@@ -11,6 +11,7 @@ export class FileSynchronizer {
     private snapshotPath: string;
     private ignorePatterns: string[];
     private supportedExtensions: string[];
+    private ignoreMatchers?: Array<(cleanPath: string) => boolean>;
 
     constructor(rootDir: string, ignorePatterns: string[] = [], supportedExtensions: string[] = []) {
         this.rootDir = rootDir;
@@ -123,70 +124,23 @@ export class FileSynchronizer {
             return false; // Don't ignore root
         }
 
+        // The patterns, compiled once for this instance; the path is cleaned once per
+        // path, not once per pattern.
+        const matchers = this.ignoreMatchers ??= this.ignorePatterns.map((p) => FileSynchronizer.compiledPattern(p));
+        const matchesAny = (filePath: string) => {
+            const cleanPath = filePath.replace(/^\/+|\/+$/g, '');
+            return !!cleanPath && matchers.some((m) => m(cleanPath));
+        };
+
         // Check direct pattern matches first
-        for (const pattern of this.ignorePatterns) {
-            if (this.matchPattern(normalizedPath, pattern)) {
-                return true;
-            }
+        if (matchesAny(normalizedPath)) {
+            return true;
         }
 
         // Check if any parent directory is ignored
         const normalizedPathParts = normalizedPath.split('/');
         for (let i = 0; i < normalizedPathParts.length; i++) {
-            const partialPath = normalizedPathParts.slice(0, i + 1).join('/');
-            for (const pattern of this.ignorePatterns) {
-                if (this.matchPattern(partialPath, pattern)) {
-                    return true;
-                }
-            }
-        }
-
-        return false;
-    }
-
-    private matchPattern(filePath: string, pattern: string): boolean {
-        // Clean both path and pattern
-        const cleanPath = filePath.replace(/^\/+|\/+$/g, '');
-        const normalizedPattern = pattern.replace(/\\/g, '/');
-        const cleanPattern = normalizedPattern.replace(/^\/+|\/+$/g, '');
-        const isRootAnchored = normalizedPattern.startsWith('/');
-        const isDirectoryPattern = normalizedPattern.endsWith('/');
-
-        if (!cleanPath || !cleanPattern) {
-            return false;
-        }
-
-        // Handle directory patterns (ending with /)
-        if (isDirectoryPattern) {
-            if (isRootAnchored) {
-                return this.simpleGlobMatch(cleanPath, cleanPattern) ||
-                    cleanPath.startsWith(`${cleanPattern}/`);
-            }
-
-            return this.matchesDirectoryPattern(cleanPath, cleanPattern);
-        }
-
-        if (isRootAnchored) {
-            return this.simpleGlobMatch(cleanPath, cleanPattern);
-        }
-
-        // Handle path patterns (containing /)
-        if (cleanPattern.includes('/')) {
-            return this.simpleGlobMatch(cleanPath, cleanPattern);
-        }
-
-        // Handle filename patterns (no /) - match against basename
-        const fileName = path.basename(cleanPath);
-        return this.simpleGlobMatch(fileName, cleanPattern);
-    }
-
-    private matchesDirectoryPattern(filePath: string, dirPattern: string): boolean {
-        const pathParts = filePath.split('/');
-        const dirPartCount = dirPattern.split('/').length;
-
-        for (let i = 0; i <= pathParts.length - dirPartCount; i++) {
-            const candidate = pathParts.slice(i, i + dirPartCount).join('/');
-            if (this.simpleGlobMatch(candidate, dirPattern)) {
+            if (matchesAny(normalizedPathParts.slice(0, i + 1).join('/'))) {
                 return true;
             }
         }
@@ -194,16 +148,62 @@ export class FileSynchronizer {
         return false;
     }
 
-    private simpleGlobMatch(text: string, pattern: string): boolean {
-        if (!text || !pattern) return false;
+    // A walk asks every pattern about every path and each of its parents: compiling
+    // the glob per call cost ~80% of a dry diff over the knowledge root (2026-09-29,
+    // 110 patterns, 18k files). Same branches as before, compiled once per pattern.
+    private static readonly patternCache = new Map<string, (cleanPath: string) => boolean>();
 
+    private static compiledPattern(pattern: string): (cleanPath: string) => boolean {
+        const cached = FileSynchronizer.patternCache.get(pattern);
+        if (cached) return cached;
+        const normalizedPattern = pattern.replace(/\\/g, '/');
+        const cleanPattern = normalizedPattern.replace(/^\/+|\/+$/g, '');
+        const isRootAnchored = normalizedPattern.startsWith('/');
+        const isDirectoryPattern = normalizedPattern.endsWith('/');
+        let matcher: (cleanPath: string) => boolean;
+        if (!cleanPattern) {
+            matcher = () => false;
+        } else {
+            const glob = FileSynchronizer.globMatcher(cleanPattern);
+            if (isDirectoryPattern) {
+                if (isRootAnchored) {
+                    matcher = (p) => glob(p) || p.startsWith(`${cleanPattern}/`);
+                } else {
+                    const dirPartCount = cleanPattern.split('/').length;
+                    matcher = (p) => {
+                        const pathParts = p.split('/');
+                        for (let i = 0; i <= pathParts.length - dirPartCount; i++) {
+                            if (glob(pathParts.slice(i, i + dirPartCount).join('/'))) return true;
+                        }
+                        return false;
+                    };
+                }
+            } else if (isRootAnchored || cleanPattern.includes('/')) {
+                // Root-anchored and path patterns (containing /) match the whole path
+                matcher = glob;
+            } else {
+                // Filename patterns (no /) match against the basename
+                matcher = (p) => glob(path.basename(p));
+            }
+        }
+        FileSynchronizer.patternCache.set(pattern, matcher);
+        return matcher;
+    }
+
+    private static globMatcher(pattern: string): (text: string) => boolean {
         // Convert glob pattern to regex
         const regexPattern = pattern
             .replace(/[.+^${}()|[\]\\]/g, '\\$&') // Escape regex special chars except *
             .replace(/\*/g, '.*'); // Convert * to .*
-
-        const regex = new RegExp(`^${regexPattern}$`);
-        return regex.test(text);
+        let regex: RegExp;
+        try {
+            regex = new RegExp(`^${regexPattern}$`);
+        } catch (error) {
+            // An inexpressible pattern (`?x`) throws where the per-call matcher threw:
+            // when a non-empty text reaches it, not when it is compiled.
+            return (text) => { if (!text) return false; throw error; };
+        }
+        return (text) => !!text && regex.test(text);
     }
 
     private buildMerkleDAG(fileHashes: Map<string, string>): MerkleDAG {
