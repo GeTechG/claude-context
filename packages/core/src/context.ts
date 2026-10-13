@@ -3536,7 +3536,35 @@ export class Context {
             }
         }
 
-        return this.applyCanonicalDedup(kept);
+        return this.applyContentDedup(this.applyCanonicalDedup(kept));
+    }
+
+    /**
+     * identical-results-take-one-slot: rows whose text is the same (line endings and
+     * outer whitespace aside) are one piece of evidence. Under CANONICAL_DEDUP_CONTENT=on the
+     * earliest (best merged rank) survives and lists the others in `alsoAt`; the
+     * reranker reads content only, so the twins would have tied anyway. Runs before
+     * the reranker, so the freed slots are filled by the next candidates. Default off.
+     */
+    private applyContentDedup(results: SemanticSearchResult[]): SemanticSearchResult[] {
+        if ((process.env.CANONICAL_DEDUP_CONTENT || '').trim().toLowerCase() !== 'on') return results;
+        const byText = new Map<string, SemanticSearchResult>();
+        const kept: SemanticSearchResult[] = [];
+        for (const r of results) {
+            // Exact text, line endings aside: indentation can be meaning, so no whitespace is folded.
+            const text = (r.content || '').replace(/\r\n/g, '\n').trim();
+            const first = text ? byText.get(text) : undefined;
+            if (!first) {
+                if (text) byText.set(text, r);
+                kept.push(r);
+                continue;
+            }
+            (first.alsoAt ??= []).push(`${r.relativePath}:${r.startLine}-${r.endLine}`);
+        }
+        if (kept.length < results.length) {
+            console.log(`[Context] 🧬 content dedup: ${results.length - kept.length} identical row(s) collapsed`);
+        }
+        return kept;
     }
 
     /**

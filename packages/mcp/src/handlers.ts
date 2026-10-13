@@ -1012,6 +1012,11 @@ export class ToolHandlers {
                 const rankLine = band
                     ? `   Relevance: ${band} (${(result.score as number).toFixed(3)})\n`
                     : `   Rank: ${index + 1}\n`;
+                // identical-results-take-one-slot: the same text at other locations, one slot.
+                const alsoAt: string[] = Array.isArray((result as any).alsoAt) ? (result as any).alsoAt : [];
+                const alsoAtLine = alsoAt.length > 0
+                    ? `   Also in (identical text): ${alsoAt.slice(0, 5).join(', ')}${alsoAt.length > 5 ? ` (+${alsoAt.length - 5} more)` : ''}\n`
+                    : '';
                 const provenance = structuredResults[index].provenance;
                 const observedVersion = provenance.resolved_revision || provenance.declared_version || provenance.requested_ref || "unknown";
                 const provenanceLines = provenance.source_id
@@ -1022,6 +1027,7 @@ export class ToolHandlers {
                     `   Location: ${location}\n` +
                     chunkIdLine +
                     rankLine +
+                    alsoAtLine +
                     provenanceLines +
                     `   Context: \n\`\`\`${result.language}\n${context}\n\`\`\`\n`;
             }).join('\n');

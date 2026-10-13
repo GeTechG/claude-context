@@ -26,6 +26,9 @@ export interface SemanticSearchResult {
     // index-class-skeletons-and-dedup-clones-across-paths: a class skeleton, whose text holds
     // no member body, so it never stands for the rows its range spans in the overlap dedup.
     skeleton?: boolean;
+    // identical-results-take-one-slot: other locations whose chunk text is identical to this
+    // one's (`path:start-end`), collapsed into this row under CANONICAL_DEDUP_CONTENT=on.
+    alsoAt?: string[];
     // rag-graph-layer Phase 1.3: structural fields surfaced to search
     // pipeline so graph-expansion can resolve forward edges (imports /
     // extends / implements / mentioned_symbols) without an extra fetch.
