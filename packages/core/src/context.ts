@@ -972,7 +972,8 @@ export class Context {
                 {
                     rerank: innerRerank,
                     limit: symbolPoolLimit,
-                    filterExpr: symbolFilterExpr,
+                    // The caller's scope holds for every pool, not only code and doc.
+                    filterExpr: userFilter ? `(${symbolFilterExpr}) and ${combinedFilter(userFilter)}` : symbolFilterExpr,
                 }
             ).catch((err) => {
                 console.warn(`[Context] ⚠️ symbol-routing pool failed: ${err}`);
@@ -985,7 +986,7 @@ export class Context {
         // and implementations rather than co-located metadata matches.
         // Pool reads chunks by symbol_name + filter `content_type in
         // ['code','docstring']` → code-collection in split mode.
-        const symbolRefsPoolPromise = this.runSymbolRefsPoolForSubject(subject, intent, codebasePath, symbolCollection);
+        const symbolRefsPoolPromise = this.runSymbolRefsPoolForSubject(subject, intent, codebasePath, symbolCollection, userFilter);
 
         const [codePool, docPool, symbolPool, symbolRefsPool] = await Promise.all([
             this.vectorDatabase.hybridSearch(
@@ -1055,6 +1056,7 @@ export class Context {
         intent: { codeSignal: boolean; docSignal: boolean },
         codebasePath: string,
         collectionName: string,
+        scopeFilter?: string,
     ): Promise<HybridSearchResult[]> {
         if (!this.getSymbolRefsPool()) return [];
         if (!intent.codeSignal) return [];
@@ -1101,6 +1103,7 @@ export class Context {
                 lspClient,
                 vectorDatabase: this.vectorDatabase,
                 collection: collectionName,
+                scopeFilter,
                 codebasePath,
                 maxRefs: this.getSymbolRefsMaxReferences(),
                 maxImpls: this.getSymbolRefsMaxImplementations(),
@@ -2500,7 +2503,7 @@ export class Context {
                             // code_example chunks may show up via reverse
                             // mentions). 'either' tries code first then prose;
                             // legacy mode hits the single collection.
-                            const fetched = await this.fetchChunksByIds(codebasePath, neighbourIds, 'either');
+                            const fetched = await this.fetchChunksByIds(codebasePath, neighbourIds, 'either', filterExpr);
                             if (fetched.length > 0) {
                                 // Convert raw HybridSearchResult to seeds and
                                 // re-run the weighted RRF with a 3rd pool.
@@ -2515,7 +2518,7 @@ export class Context {
                                 );
                                 semanticMerged = reMerged.map((r) => this.toSemanticResult(r));
                                 console.log(`[Context] 🕸️  graph-expansion: ${neighbourIds.length} candidates, ${fetched.length} fetched, weight=${this.getGraphPoolWeight()}`);
-                            } else if (Date.now() - this.staleGraphChunkWarnedAt > 60_000) {
+                            } else if (!filterExpr?.trim() && Date.now() - this.staleGraphChunkWarnedAt > 60_000) {
                                 this.staleGraphChunkWarnedAt = Date.now();
                                 console.warn(`[Context] ⚠️ graph index points to ${neighbourIds.length} chunk_id(s) not present in '${collectionName}'; consider reindex`);
                             }
@@ -2546,7 +2549,7 @@ export class Context {
                         if (neighbourIds.length > 0) {
                             // Collection-aware: prose-graph chunk_ids live in
                             // the prose collection under SPLIT_COLLECTIONS=true.
-                            const fetched = (await this.fetchChunksByIds(codebasePath, neighbourIds, 'prose')).slice(0, cap);
+                            const fetched = (await this.fetchChunksByIds(codebasePath, neighbourIds, 'prose', filterExpr)).slice(0, cap);
                             if (fetched.length > 0) {
                                 const proseGraphMerge = [
                                     ...mergePools,
@@ -2564,7 +2567,7 @@ export class Context {
                                     return s;
                                 });
                                 console.log(`[Context] 🪢 prose-graph expansion: ${neighbourIds.length} candidates, ${fetched.length} fetched, weight=${this.getProseGraphPoolWeight()}`);
-                            } else if (Date.now() - this.staleProseGraphChunkWarnedAt > 60_000) {
+                            } else if (!filterExpr?.trim() && Date.now() - this.staleProseGraphChunkWarnedAt > 60_000) {
                                 this.staleProseGraphChunkWarnedAt = Date.now();
                                 console.warn(`[Context] ⚠️ prose-graph points to ${neighbourIds.length} chunk_id(s) not present in the prose collection; consider rebuild`);
                             }
@@ -2593,7 +2596,7 @@ export class Context {
                             // only from content_type='code' chunks; partners
                             // come from canonical_chunk_ids of symbols (code
                             // or docstring) → always code-collection.
-                            const fetched = await this.fetchChunksByIds(codebasePath, bridge.chunkIds, 'code');
+                            const fetched = await this.fetchChunksByIds(codebasePath, bridge.chunkIds, 'code', filterExpr);
                             if (fetched.length > 0) {
                                 const bridgePoolMerge = [
                                     ...mergePools,
@@ -2618,7 +2621,7 @@ export class Context {
                                     return s;
                                 });
                                 console.log(`[Context] 🌉 comparison-bridge: seeds=${bridge.seedsCount} pkg_hits=${bridge.packageHits} sup_hits=${bridge.supertypeHits} fetched=${fetched.length} weight=${this.getComparisonBridgePoolWeight()}`);
-                            } else if (Date.now() - this.staleGraphChunkWarnedAt > 60_000) {
+                            } else if (!filterExpr?.trim() && Date.now() - this.staleGraphChunkWarnedAt > 60_000) {
                                 this.staleGraphChunkWarnedAt = Date.now();
                                 console.warn(`[Context] ⚠️ comparison-bridge points to ${bridge.chunkIds.length} chunk_id(s) not present in '${collectionName}'; consider reindex`);
                             }
@@ -2857,6 +2860,7 @@ export class Context {
         codebasePath: string,
         ids: string[],
         mode: 'code' | 'prose' | 'either' = 'either',
+        scopeFilter?: string,
     ): Promise<HybridSearchResult[]> {
         if (ids.length === 0) return [];
         // Sanitize ids to a Milvus filter expression. id is VarChar PK;
@@ -2866,7 +2870,9 @@ export class Context {
             .filter((id) => typeof id === 'string' && /^[A-Za-z0-9_-]+$/.test(id))
             .map((id) => `"${id}"`);
         if (safeIds.length === 0) return [];
-        const filter = `id in [${safeIds.join(',')}]`;
+        // An id outside the caller's scope does not come back, like a stale id.
+        const scope = scopeFilter?.trim();
+        const filter = scope ? `id in [${safeIds.join(',')}] and (${scope})` : `id in [${safeIds.join(',')}]`;
         const outputFields = [
             'id', 'content', 'relativePath', 'startLine', 'endLine', 'fileExtension', 'metadata',
             'content_type', 'symbol_kind', 'symbol_name', 'parent_symbol', 'heading_path',

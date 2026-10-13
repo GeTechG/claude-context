@@ -48,6 +48,8 @@ export type SymbolRefsParsed = ParsedQName | SingleSymbolParsed;
 export interface SymbolRefsPoolOptions {
     /** Original query, kept for diagnostics only. */
     query: string;
+    /** The caller's scope (categories / extensions) as a Milvus expression; applied to the returned rows only. */
+    scopeFilter?: string;
     /** Either a structured qualified-name parse or a single-symbol parse. */
     parsed: SymbolRefsParsed;
     /**
@@ -374,7 +376,7 @@ export async function runSymbolRefsPool(opts: SymbolRefsPoolOptions): Promise<Hy
         return [];
     }
 
-    const documents = await fetchOrderedDocuments(opts.vectorDatabase, opts.collection, orderedChunkIds);
+    const documents = await fetchOrderedDocuments(opts.vectorDatabase, opts.collection, orderedChunkIds, opts.scopeFilter);
     const results: HybridSearchResult[] = documents.map((d) => ({
         document: d.document,
         score: 1 / (rrfK + d.rank),
@@ -463,10 +465,13 @@ async function fetchOrderedDocuments(
     vectorDatabase: VectorDatabase,
     collection: string,
     orderedIds: string[],
+    scopeFilter?: string,
 ): Promise<OrderedDocument[]> {
     const safe = orderedIds.filter((id) => /^[A-Za-z0-9_-]+$/.test(id));
     if (safe.length === 0) return [];
-    const filter = `id in [${safe.map((id) => `"${id}"`).join(',')}]`;
+    const idFilter = `id in [${safe.map((id) => `"${id}"`).join(',')}]`;
+    const scope = scopeFilter?.trim();
+    const filter = scope ? `${idFilter} and (${scope})` : idFilter;
     let rows: Record<string, any>[];
     try {
         rows = await vectorDatabase.query(collection, filter, HYBRID_OUTPUT_FIELDS, safe.length);

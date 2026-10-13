@@ -220,6 +220,29 @@ describe('Context.runSymbolRefsPoolForSubject — activation gates', () => {
         expect(lsp.findReferencingSymbols).toHaveBeenCalledWith('BytesBuffer', 'std/BytesBuffer.hx', 20);
     });
 
+    // extension-filter-holds-for-every-result: the scope given to the Context
+    // glue reaches the pool's hydration query.
+    it('hands the caller scope through to the hydration query', async () => {
+        process.env.SYMBOL_REFS_POOL = 'true';
+        const ctx = makeCtx() as any;
+        withVocab(ctx, new Set(['Bytes', 'toString']));
+        stubLsp(ctx, {
+            findSymbol: jest.fn(async () => []),
+            findReferencingSymbols: jest.fn(async () => []),
+            findImplementations: jest.fn(async () => []),
+        });
+        const dbQuery = (ctx.vectorDatabase.query as jest.Mock);
+        dbQuery.mockImplementation(async (_col: string, filter: string) => {
+            if (/symbol_name == "Bytes"/.test(filter)) return [{ id: 'cb', relativePath: 'std/Bytes.hx' }];
+            if (filter.startsWith('id in')) return [{ id: 'cb', relativePath: 'std/Bytes.hx', metadata: '{}' }];
+            return [];
+        });
+        const scope = `fileExtension in ['.hx']`;
+        await ctx.runSymbolRefsPoolForSubject('Bytes.toString', { codeSignal: true, docSignal: false }, '/codebase', 'col', scope);
+        const hydration = dbQuery.mock.calls.map((c: any[]) => c[1] as string).filter((f) => f.startsWith('id in'));
+        expect(hydration).toEqual([`id in ["cb"] and (${scope})`]);
+    });
+
     // local-rag #85 review: the latch must fail the ACTIVATION, not the query.
     // `symbolRefsPoolPromise` is the only one of the four pools that enters the
     // caller's `Promise.all` without a `.catch()` of its own — the other three

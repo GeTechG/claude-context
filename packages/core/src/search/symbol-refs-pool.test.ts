@@ -89,6 +89,38 @@ describe('runSymbolRefsPool', () => {
         expect(out[0].score).toBeGreaterThan(out[1].score);
     });
 
+    it('applies the caller scope to the returned rows only (hydration), and nothing without one', async () => {
+        const stubs = {
+            declRows: new Map([['Bytes', [{ id: 'c_bytes', relativePath: 'std/Bytes.hx' } as FakeRow]]]),
+            locationRows: new Map<string, FakeRow[]>([['std/Input.hx', [{ id: 'c_input' }]]]),
+            hydrations: new Map<string, FakeRow>([
+                ['c_bytes', { id: 'c_bytes', metadata: '{}' }],
+                ['c_input', { id: 'c_input', metadata: '{}' }],
+            ]),
+        };
+        const scope = `fileExtension in ['.xml']`;
+        const filtersOf = (db: any): string[] => db.query.mock.calls.map((c: any[]) => c[1] as string);
+        const run = (vectorDatabase: any, scopeFilter?: string) => runSymbolRefsPool({
+            ...baseOpts,
+            parsed: { symbolName: 'Bytes' },
+            lspClient: makeLsp({ refs: [loc('std/Input.hx', 10, 10)], impls: [] }),
+            vectorDatabase,
+            scopeFilter,
+        });
+
+        const scoped = makeVectorDb(stubs);
+        await run(scoped, scope);
+        const withScope = filtersOf(scoped).filter((f) => f.includes(scope));
+        expect(withScope).toHaveLength(1);
+        expect(withScope[0]).toMatch(/^id in \[.*\] and \(fileExtension in \['\.xml'\]\)$/);
+
+        const unscoped = makeVectorDb(stubs);
+        await run(unscoped);
+        const hydration = filtersOf(unscoped).filter((f) => f.startsWith('id in'));
+        expect(hydration).toHaveLength(1);
+        expect(hydration[0]).toMatch(/^id in \[[^\]]*\]$/);
+    });
+
     it('uses Class/method form for qualified-name parses (Serena name_path syntax)', async () => {
         const lsp = makeLsp({ refs: [], impls: [] });
         const declRows = new Map([['Bytes', [{ id: 'c_bytes', relativePath: 'std/Bytes.hx' } as FakeRow]]]);
