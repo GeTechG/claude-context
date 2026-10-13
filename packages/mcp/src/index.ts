@@ -114,10 +114,12 @@ Index a codebase directory to enable semantic search using a configurable code s
 
 
         const search_description = `
-Search the indexed codebase using natural language queries within a specified absolute path.
+Search the indexed corpus. Omit \`path\` for the local knowledge base.
 
-⚠️ **IMPORTANT**:
-- You MUST provide an absolute path.
+⚠️ **How to write the query**:
+- Ask ONE thing, as a full sentence: "Why does my character bump on the seams between tiles?" — not "character tile seams collision bump physics".
+- A list of descriptive words is scored near zero by the reranker even when the right passage is found. Two topics are two calls.
+- Exact identifiers you already know (\`CanvasItem.z_index\`, \`move_and_slide\`) are a good query, alone, a few together, or inside the sentence.
 
 🎯 **When to Use**:
 This tool is versatile and can be used before completing various tasks to retrieve relevant context:
@@ -191,7 +193,7 @@ This tool is versatile and can be used before completing various tasks to retrie
                                 },
                                 query: {
                                     type: "string",
-                                    description: "Natural language query to search for in the codebase"
+                                    description: "One question as a full sentence, about one thing; or exact identifiers you already know. Not a list of descriptive keywords."
                                 },
                                 categories: {
                                     type: "array",

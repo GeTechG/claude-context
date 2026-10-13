@@ -693,7 +693,7 @@ Search the indexed codebase using natural language queries with hybrid search (B
 **Parameters:**
 
 - `path` (required): Absolute path to the codebase directory to search in
-- `query` (required): Natural language query to search for in the codebase
+- `query` (required): One question as a full sentence, about one thing; or exact identifiers you already know. Not a list of descriptive keywords
 - `limit` (optional): Maximum number of results to return (default: 10, max: 50)
 - `extensionFilter` (optional): List of file extensions to filter results (e.g., ['.ts', '.py']) (default: [])
 

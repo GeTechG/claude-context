@@ -59,6 +59,16 @@ function confidenceBand(score: unknown): "low" | "medium" | "high" | null {
     return "high";
 }
 
+// descriptive-queries-are-asked-as-questions: the line every band prints is unchanged; a
+// `low` page adds, in order, what to try — the cross-encoder scores a list of descriptive
+// words near zero even against the passage that answers it, so the form of the query comes
+// before the symbol-seeded re-query, and "not covered" comes last.
+export function confidenceLine(band: "low" | "medium" | "high", topScore: string): string {
+    const line = `\nRetrieval confidence: ${band} (top ${topScore}) — heuristic within-query signal; low ⇒ descriptive query under-performed, seed a symbol-based re-query or fall to Serena.`;
+    if (band !== "low") return line;
+    return `${line} In order: (1) if the query was a list of descriptive words, re-ask it as ONE full-sentence question about ONE thing; (2) for a code question, make one re-query from exact identifiers (the Candidate symbols below); (3) only if both stay low, treat this scope as probably not covering it.`;
+}
+
 export class ToolHandlers {
     private context: Context;
     private snapshotManager: SnapshotManager;
@@ -1047,7 +1057,7 @@ export class ToolHandlers {
             const topBand = confidenceBand((searchResults[0] as any)?.score);
             if (topBand) {
                 const topScore = ((searchResults[0] as any).score as number).toFixed(3);
-                resultMessage += `\nRetrieval confidence: ${topBand} (top ${topScore}) — heuristic within-query signal; low ⇒ descriptive query under-performed, seed a symbol-based re-query or fall to Serena.`;
+                resultMessage += confidenceLine(topBand, topScore);
             }
             resultMessage += `\n\n${formattedResults}`;
 
