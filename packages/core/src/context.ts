@@ -189,6 +189,7 @@ let docChannelDepth: { raw: string; depth: number; inertLoggedFor: Set<number> }
 // dense-channel-search-width: HNSW's `ef` ceiling in Milvus; HYBRID_DENSE_EF above it is invalid.
 const MILVUS_HNSW_EF_CEILING = 32768;
 let denseSearchWidth: { raw: string; ef: number } | null = null;
+let learnedSparseDrop: { raw: string; ratio: number } | null = null;
 // show-the-reranker-the-file-path: RERANKER_PASSAGE_PATH values already warned
 // about as unrecognised (once per process per value).
 const warnedRerankerPassagePath = new Set<string>();
@@ -881,7 +882,7 @@ export class Context {
             reqs.push({
                 data: sparseDict,
                 anns_field: 'sparse_learned',
-                param: {},
+                param: this.getLearnedSparseSearchParams(),
                 limit,
             });
         }
@@ -1249,6 +1250,29 @@ export class Context {
             denseSearchWidth = { raw, ef };
         }
         return denseSearchWidth.ef ? { ef: Math.max(denseSearchWidth.ef, limit) } : {};
+    }
+
+    /**
+     * learned-sparse-drop-ratio: HYBRID_LEARNED_SPARSE_DROP_RATIO — the share of
+     * the learned-sparse query's lowest-weighted dimensions the store ignores
+     * (`drop_ratio_search`). Its query is word pieces weighted by IDF, so the
+     * weakest are fragments, punctuation and function words; BM25's whole words
+     * are not touched. Unset, `0` or invalid (outside (0, 1); warned once) sends
+     * no parameter. Measured in
+     * `infra/cross-corpus-runs/sparse-drop-ratio-2026-10-14/`.
+     */
+    private getLearnedSparseSearchParams(): Record<string, number> {
+        const raw = (envManager.get('HYBRID_LEARNED_SPARSE_DROP_RATIO') ?? '').trim();
+        if (!learnedSparseDrop || learnedSparseDrop.raw !== raw) {
+            const n = Number(raw);
+            let ratio = 0;
+            if (raw !== '' && raw !== '0') {
+                if (Number.isFinite(n) && n > 0 && n < 1) ratio = n;
+                else console.warn(`[Context] ⚠️ Ignoring HYBRID_LEARNED_SPARSE_DROP_RATIO=${raw}: expected a number between 0 and 1; the learned-sparse channel keeps every query term`);
+            }
+            learnedSparseDrop = { raw, ratio };
+        }
+        return learnedSparseDrop.ratio ? { drop_ratio_search: learnedSparseDrop.ratio } : {};
     }
 
     /**
