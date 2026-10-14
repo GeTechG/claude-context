@@ -986,9 +986,13 @@ export class MilvusVectorDatabase implements VectorDatabase {
                 const sub: any = {
                     data: Array.isArray(req.data) ? req.data : [req.data],
                     anns_field: req.anns_field,
-                    param: req.param,
                     limit: req.limit,
                 };
+                // dense-channel-search-width: the SDK reads `params`; a `param` key is
+                // dropped without an error. An empty object is sent as no parameter.
+                if (req.param && Object.keys(req.param).length > 0) {
+                    sub.params = req.param;
+                }
                 // Phase 0+: push filter into each AnnSearchRequest so each
                 // channel restricts candidates separately. Top-level expr is
                 // honored by some Milvus versions and ignored by others —
@@ -1007,7 +1011,7 @@ export class MilvusVectorDatabase implements VectorDatabase {
 
             for (const sub of subRequests) {
                 console.log(`[MilvusDB] 🔍 Channel '${sub.anns_field}' params:`, JSON.stringify({
-                    param: sub.param,
+                    params: sub.params,
                     limit: sub.limit,
                     data_summary: typeof sub.data === 'string'
                         ? sub.data.substring(0, 50) + '...'

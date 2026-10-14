@@ -57,6 +57,10 @@ async function createCollectionWithLimitCheck(
  * This implementation is designed for environments where gRPC is not available,
  * such as VSCode extensions or browser environments.
  */
+// dense-channel-search-width: the engine sends `{}` for "no parameter"; this adapter keeps its own
+// defaults for that case, as it did when the engine's parameters were set but never reached gRPC.
+const nonEmpty = (p?: Record<string, any>) => (p && Object.keys(p).length > 0 ? p : undefined);
+
 export class MilvusRestfulVectorDatabase implements VectorDatabase {
     protected config: MilvusRestfulConfig;
     private baseUrl: string | null = null;
@@ -860,7 +864,7 @@ export class MilvusRestfulVectorDatabase implements VectorDatabase {
                 outputFields: ["*"],
                 searchParams: {
                     metricType: "COSINE",
-                    params: searchRequests[0].param || { "nprobe": 10 }
+                    params: nonEmpty(searchRequests[0].param) || { "nprobe": 10 }
                 }
             };
 
@@ -872,7 +876,7 @@ export class MilvusRestfulVectorDatabase implements VectorDatabase {
                 outputFields: ["*"],
                 searchParams: {
                     metricType: "BM25",
-                    params: searchRequests[1].param || { "drop_ratio_search": 0.2 }
+                    params: nonEmpty(searchRequests[1].param) || { "drop_ratio_search": 0.2 }
                 }
             };
 

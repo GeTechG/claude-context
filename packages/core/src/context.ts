@@ -186,6 +186,9 @@ const DEFAULT_RERANKER_OUTPUT_K = 15;
 const MILVUS_TOPK_CEILING = 16384;
 // Resolved once per distinct HYBRID_DOC_CHANNEL_K setting, per process.
 let docChannelDepth: { raw: string; depth: number; inertLoggedFor: Set<number> } | null = null;
+// dense-channel-search-width: HNSW's `ef` ceiling in Milvus; HYBRID_DENSE_EF above it is invalid.
+const MILVUS_HNSW_EF_CEILING = 32768;
+let denseSearchWidth: { raw: string; ef: number } | null = null;
 // show-the-reranker-the-file-path: RERANKER_PASSAGE_PATH values already warned
 // about as unrecognised (once per process per value).
 const warnedRerankerPassagePath = new Set<string>();
@@ -865,8 +868,8 @@ export class Context {
             ? `${subject} ${sparseExtra.join(' ')}`
             : subject;
         const reqs: HybridSearchRequest[] = [
-            { data: queryEmbedding.vector, anns_field: 'vector', param: { nprobe: 10 }, limit },
-            { data: sparseData, anns_field: 'sparse_vector', param: { drop_ratio_search: 0.2 }, limit },
+            { data: queryEmbedding.vector, anns_field: 'vector', param: this.getDenseSearchParams(limit), limit },
+            { data: sparseData, anns_field: 'sparse_vector', param: {}, limit },
         ];
         if (queryEmbedding.sparse && this.queriesLearnedSparse(queryEmbedding)) {
             const sparseDict: Record<string, number> = {};
@@ -878,7 +881,7 @@ export class Context {
             reqs.push({
                 data: sparseDict,
                 anns_field: 'sparse_learned',
-                param: { drop_ratio_search: 0.2 },
+                param: {},
                 limit,
             });
         }
@@ -1224,6 +1227,28 @@ export class Context {
             return perPoolK;
         }
         return depth;
+    }
+
+    /**
+     * dense-channel-search-width: HYBRID_DENSE_EF — the dense channel's HNSW
+     * search width, `max(knob, limit)` (HNSW refuses `ef < topk`). Unset, `0`
+     * or invalid (not a positive integer, above the ef ceiling; warned once)
+     * sends no parameter: the server's default `ef = limit`, the request every
+     * search sent before (the `nprobe`/`drop_ratio_search` the engine used to
+     * set went under a key the SDK drops). Measured in
+     * `infra/cross-corpus-runs/dense-channel-search-width-2026-10-14/`.
+     */
+    private getDenseSearchParams(limit: number): Record<string, number> {
+        const raw = (envManager.get('HYBRID_DENSE_EF') ?? '').trim();
+        if (!denseSearchWidth || denseSearchWidth.raw !== raw) {
+            let ef = raw === '' || raw === '0' ? 0 : this.getPositiveIntFromEnv('HYBRID_DENSE_EF', 0);
+            if (ef > MILVUS_HNSW_EF_CEILING) {
+                console.warn(`[Context] ⚠️ Ignoring HYBRID_DENSE_EF=${raw}: above the HNSW ef ceiling ${MILVUS_HNSW_EF_CEILING}; the dense channel searches at the server's default width`);
+                ef = 0;
+            }
+            denseSearchWidth = { raw, ef };
+        }
+        return denseSearchWidth.ef ? { ef: Math.max(denseSearchWidth.ef, limit) } : {};
     }
 
     /**
