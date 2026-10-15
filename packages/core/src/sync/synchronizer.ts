@@ -208,15 +208,11 @@ export class FileSynchronizer {
 
     private buildMerkleDAG(fileHashes: Map<string, string>): MerkleDAG {
         const dag = new MerkleDAG();
-        const keys = Array.from(fileHashes.keys());
-        const sortedPaths = keys.slice().sort(); // Create a sorted copy
+        // Sorted, so the root depends on the file set and not on walk or snapshot order.
+        const sortedPaths = Array.from(fileHashes.keys()).sort();
 
         // Create a root node for the entire directory
-        let valuesString = "";
-        keys.forEach(key => {
-            valuesString += fileHashes.get(key);
-        });
-        const rootNodeData = "root:" + valuesString;
+        const rootNodeData = "root:" + sortedPaths.map(p => fileHashes.get(p)).join('');
         const rootNodeId = dag.addNode(rootNodeData);
 
         // Add each file as a child of the root
