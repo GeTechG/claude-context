@@ -329,10 +329,7 @@ export class FileSynchronizer {
             for (const [key, value] of obj.fileHashes) {
                 this.fileHashes.set(key, value);
             }
-
-            if (obj.merkleDAG) {
-                this.merkleDAG = MerkleDAG.deserialize(obj.merkleDAG);
-            }
+            // A stored merkleDAG is not read: initialize() rebuilds it from fileHashes.
             console.log(`Loaded snapshot from ${this.snapshotPath}`);
         } catch (error: any) {
             if (error.code === 'ENOENT') {
