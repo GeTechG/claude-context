@@ -11,7 +11,7 @@ import {
     InsertResult,
 } from './types';
 import { ClusterManager } from './zilliz-utils';
-import { insertRowsWithRecovery } from './insert-recovery';
+import { insertRowsWithRecovery, statusFailed } from './insert-recovery';
 
 export interface MilvusConfig {
     address?: string;
@@ -205,6 +205,18 @@ export class MilvusVectorDatabase implements VectorDatabase {
     }
 
     /**
+     * Request an index and wait for it. The SDK returns a rejected request as a
+     * status, not a throw: an unchecked one goes on to load an unindexed collection.
+     */
+    private async createIndexAndWait(collectionName: string, params: { field_name: string } & Record<string, any>): Promise<void> {
+        const status = await this.client!.createIndex(params as any);
+        if (statusFailed(status)) {
+            throw new Error(`Failed to create index for field '${params.field_name}' in collection '${collectionName}': ${status.error_code || 'UnknownError'} (${status.code}): ${status.reason || 'no reason given'}`);
+        }
+        await this.waitForIndexReady(collectionName, params.field_name);
+    }
+
+    /**
      * Wait for an index to be ready before proceeding
      * Polls index build progress with exponential backoff up to 60 seconds
      */
@@ -236,21 +248,23 @@ export class MilvusVectorDatabase implements VectorDatabase {
                 console.log(`[MilvusDB] 📊 Index build progress for '${fieldName}': indexed_rows=${indexBuildProgress.indexed_rows}, total_rows=${indexBuildProgress.total_rows}`);
                 console.log(`[MilvusDB] 📊 Full response:`, JSON.stringify(indexBuildProgress));
 
-                // Check if index building is complete
-                if (indexBuildProgress.indexed_rows === indexBuildProgress.total_rows) {
-                    console.log(`[MilvusDB] ✅ Index on field '${fieldName}' is ready! (${indexBuildProgress.indexed_rows}/${indexBuildProgress.total_rows} rows indexed)`);
-                    return;
-                }
-
-                // Check for error status
-                if (indexBuildProgress.status && indexBuildProgress.status.error_code !== 'Success') {
+                // Status before counts: a missing index answers IndexNotExist with 0/0 rows,
+                // which the count check alone reads as ready (upstream PR #432).
+                if (statusFailed(indexBuildProgress.status)) {
                     // Handle known issue with older Milvus versions where sparse vector index progress returns incorrect error
                     if (indexBuildProgress.status.reason && indexBuildProgress.status.reason.includes('index duplicates[indexName=]')) {
                         console.log(`[MilvusDB] ⚠️  Index progress check returned known older Milvus issue: ${indexBuildProgress.status.reason}`);
                         console.log(`[MilvusDB] ⚠️  This is a known issue with older Milvus versions - treating as index ready`);
                         return; // Treat as ready since this is a false error
                     }
-                    throw new Error(`Index creation failed for field '${fieldName}' in collection '${collectionName}': ${indexBuildProgress.status.reason}`);
+                    const st = indexBuildProgress.status;
+                    throw new Error(`Index creation failed for field '${fieldName}' in collection '${collectionName}': ${st.error_code || 'UnknownError'} (${st.code}): ${st.reason || 'no reason given'}`);
+                }
+
+                // Check if index building is complete
+                if (indexBuildProgress.indexed_rows === indexBuildProgress.total_rows) {
+                    console.log(`[MilvusDB] ✅ Index on field '${fieldName}' is ready! (${indexBuildProgress.indexed_rows}/${indexBuildProgress.total_rows} rows indexed)`);
+                    return;
                 }
 
                 console.log(`[MilvusDB] 📊 Index building in progress: ${indexBuildProgress.indexed_rows}/${indexBuildProgress.total_rows} rows indexed`);
@@ -454,10 +468,7 @@ export class MilvusVectorDatabase implements VectorDatabase {
         };
 
         console.log(`[MilvusDB] 🔧 Creating index for field 'vector' in collection '${collectionName}'...`);
-        await this.client.createIndex(indexParams);
-
-        // Wait for index to be ready before loading collection
-        await this.waitForIndexReady(collectionName, 'vector');
+        await this.createIndexAndWait(collectionName, indexParams);
 
         // Load collection to memory with retry logic
         await this.loadCollectionWithRetry(collectionName);
@@ -850,10 +861,7 @@ export class MilvusVectorDatabase implements VectorDatabase {
             metric_type: MetricType.COSINE,
         };
         console.log(`[MilvusDB] 🔧 Creating dense vector index for field 'vector' in collection '${collectionName}'...`);
-        await this.client.createIndex(denseIndexParams);
-
-        // Wait for dense vector index to be ready
-        await this.waitForIndexReady(collectionName, 'vector');
+        await this.createIndexAndWait(collectionName, denseIndexParams);
 
         // Index for sparse vector
         const sparseIndexParams = {
@@ -865,10 +873,7 @@ export class MilvusVectorDatabase implements VectorDatabase {
         };
         console.log(`[MilvusDB] 🔧 Creating sparse vector index for field 'sparse_vector' in collection '${collectionName}'...`);
 
-        await this.client.createIndex(sparseIndexParams);
-
-        // Wait for sparse vector index to be ready
-        await this.waitForIndexReady(collectionName, 'sparse_vector');
+        await this.createIndexAndWait(collectionName, sparseIndexParams);
 
         if (enableLearnedSparse) {
             // BGE-M3 lexical_weights are non-negative; IP (max-inner-product)
@@ -882,8 +887,7 @@ export class MilvusVectorDatabase implements VectorDatabase {
                 metric_type: MetricType.IP,
             };
             console.log(`[MilvusDB] 🔧 Creating learned-sparse index for field 'sparse_learned' in collection '${collectionName}'...`);
-            await this.client.createIndex(learnedSparseIndexParams);
-            await this.waitForIndexReady(collectionName, 'sparse_learned');
+            await this.createIndexAndWait(collectionName, learnedSparseIndexParams);
         }
 
         // Load collection to memory with retry logic

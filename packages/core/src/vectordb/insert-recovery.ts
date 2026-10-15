@@ -92,6 +92,18 @@ export function fieldLimitViolations(
 }
 
 /**
+ * A Milvus status fails when either signal fails: a response carrying code 1100
+ * with a stale `error_code: 'Success'` (or the reverse) is not a success. An
+ * absent status or field says nothing and is not read as failure.
+ */
+export function statusFailed(status: any): boolean {
+    if (!status) return false;
+    const codeOk = status.code === undefined || status.code === null || status.code === 0;
+    const nameOk = status.error_code === undefined || status.error_code === null || status.error_code === 'Success';
+    return !codeOk || !nameOk;
+}
+
+/**
  * Read a Milvus SDK insert response. The SDK reports schema/field validation
  * errors in the returned status object instead of throwing, so a batch that
  * "succeeded" here may have written nothing at all.
@@ -111,20 +123,13 @@ export function readInsertResponse(resp: any, collectionName: string, operation:
                 `${errIndex.length}/${rowCount} rows rejected (status=${status?.reason || 'unknown'})`,
         };
     }
-    // Either signal failing is a failure: a response carrying code 1100 with a
-    // stale `error_code: 'Success'` (or the reverse) is not a successful insert.
-    // An absent field says nothing and must not be read as failure.
-    if (status) {
-        const codeOk = status.code === undefined || status.code === null || status.code === 0;
-        const nameOk = status.error_code === undefined || status.error_code === null || status.error_code === 'Success';
-        if (!codeOk || !nameOk) {
-            return {
-                kind: 'rejected',
-                message:
-                    `[MilvusDB] ${operation} into '${collectionName}' failed: ` +
-                    `${status.error_code || 'UnknownError'} (${status.code}): ${status.reason || 'no reason given'}`,
-            };
-        }
+    if (statusFailed(status)) {
+        return {
+            kind: 'rejected',
+            message:
+                `[MilvusDB] ${operation} into '${collectionName}' failed: ` +
+                `${status.error_code || 'UnknownError'} (${status.code}): ${status.reason || 'no reason given'}`,
+        };
     }
     return { kind: 'ok' };
 }
