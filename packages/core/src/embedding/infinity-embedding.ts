@@ -12,6 +12,17 @@ export interface InfinityEmbeddingConfig {
     // dense /embeddings call and attach `sparse: {indices, values}`.
     sparseURL?: string;
     sparseModel?: string;
+    // reuse-embeddings-by-input-hash: optional passage-vector cache per channel. Each
+    // channel gets the exact texts posted (after preprocessText) and the encoder to call
+    // for the ones it cannot answer; it returns one vector per text, in order. Query
+    // encodes (`embed`) and the dimension probe never pass through it.
+    passageCache?: { dense?: PassageChannel<number[]>; sparse?: PassageChannel<SparseVector> };
+}
+
+export interface PassageChannel<T> {
+    // `endpoint` is the sidecar URL the encoder posts to, so a channel shared by two
+    // embedders can tell a call aimed at another sidecar from its own.
+    encode(texts: string[], encoder: (texts: string[]) => Promise<T[]>, endpoint?: string): Promise<T[]>;
 }
 
 interface InfinityEmbeddingsResponse {
@@ -197,28 +208,33 @@ export class InfinityEmbedding extends Embedding {
             );
         }
 
+        const cache = this.config.passageCache || {};
+        const encodeDense = async (input: string[]): Promise<number[][]> => {
+            const json = await this.postEmbeddings(input, 'passage');
+            json.data.sort((a, b) => a.index - b.index);
+            return json.data.map((item) => item.embedding);
+        };
+        const dense = cache.dense ? cache.dense.encode(processed, encodeDense, this.config.baseURL) : encodeDense(processed);
+
         if (this.sparseURL) {
-            const [denseResp, sparseResp] = await Promise.all([
-                this.postEmbeddings(processed, 'passage'),
-                this.postSparse(processed, 'passage'),
+            const encodeSparse = async (input: string[]): Promise<SparseVector[]> => {
+                const json = await this.postSparse(input, 'passage');
+                json.data.sort((a, b) => a.index - b.index);
+                return json.data.map((item) => this.toSparseVector(item));
+            };
+            const [vectors, sparse] = await Promise.all([
+                dense,
+                cache.sparse ? cache.sparse.encode(processed, encodeSparse, this.sparseURL) : encodeSparse(processed),
             ]);
-            denseResp.data.sort((a, b) => a.index - b.index);
-            sparseResp.data.sort((a, b) => a.index - b.index);
-            if (denseResp.data.length !== sparseResp.data.length) {
+            if (vectors.length !== sparse.length) {
                 throw new Error(
-                    `[InfinityEmbedding] dense/sparse length mismatch: ${denseResp.data.length} vs ${sparseResp.data.length}`,
+                    `[InfinityEmbedding] dense/sparse length mismatch: ${vectors.length} vs ${sparse.length}`,
                 );
             }
-            return denseResp.data.map((item, i) => ({
-                vector: item.embedding,
-                dimension: this.dimension,
-                sparse: this.toSparseVector(sparseResp.data[i]),
-            }));
+            return vectors.map((vector, i) => ({ vector, dimension: this.dimension, sparse: sparse[i] }));
         }
 
-        const json = await this.postEmbeddings(processed, 'passage');
-        json.data.sort((a, b) => a.index - b.index);
-        return json.data.map((item) => ({ vector: item.embedding, dimension: this.dimension }));
+        return (await dense).map((vector) => ({ vector, dimension: this.dimension }));
     }
 
     getDimension(): number {
