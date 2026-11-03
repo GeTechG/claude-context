@@ -64,6 +64,25 @@ export interface SymbolRefsPoolOptions {
      * With `null` the pool is a pure function of the index.
      */
     lspClient: SerenaLspClient | null;
+    /**
+     * pool-waits-for-the-language-server-within-a-budget: how long the hop-1
+     * language-server calls may take, from the moment they are sent. Past it the
+     * pool goes on with the declaration and the index's own references, and the
+     * late answers are ignored. 0 or unset = no bound (the behaviour before).
+     */
+    lspBudgetMs?: number;
+    /**
+     * Why the caller passed no client although the language server is enabled
+     * (e.g. `busy`: too many pools already waiting on it), so the log says that
+     * instead of `lsp(off)`.
+     */
+    lspSkipped?: string;
+    /**
+     * Called once with the promise of the hop-1 language-server calls, when they are
+     * sent. Unbounded by the budget: the caller holds its in-flight slot until THIS
+     * settles, because a call past the budget still occupies the server's queue.
+     */
+    onLspCalls?: (calls: Promise<unknown>) => void;
     /** Milvus connector. */
     vectorDatabase: VectorDatabase;
     /** Target Milvus collection. */
@@ -162,6 +181,25 @@ interface OrderedDocument {
     document: VectorDocument;
 }
 
+/**
+ * pool-waits-for-the-language-server-within-a-budget: the settled calls, or
+ * `null` when they did not settle within `ms`. The calls are not cancelled
+ * (the client has no cancel); their late answers are dropped. The timer never
+ * holds the process open.
+ */
+export async function withinBudget<T>(work: Promise<T>, ms: number): Promise<T | null> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expired = new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), ms);
+        if (timer && typeof (timer as any).unref === 'function') (timer as any).unref();
+    });
+    try {
+        return await Promise.race([work, expired]);
+    } finally {
+        if (timer) clearTimeout(timer);
+    }
+}
+
 export async function runSymbolRefsPool(opts: SymbolRefsPoolOptions): Promise<HybridSearchResult[]> {
     const rrfK = opts.rrfK && opts.rrfK > 0 ? opts.rrfK : DEFAULT_RRF_K;
     const maxHops = opts.maxHops && opts.maxHops >= 2 ? 2 : 1;
@@ -210,6 +248,7 @@ export async function runSymbolRefsPool(opts: SymbolRefsPoolOptions): Promise<Hy
     let refs: Location[] = [];
     let impls: Location[] = [];
     let refsSkipped = false;
+    let lspOverBudget = false;
     if (declChunks.length > 0) {
         const declRel = declChunks[0].relativePath;
         // Gate the subject of the call that is actually made: `callPath`, which
@@ -228,7 +267,7 @@ export async function runSymbolRefsPool(opts: SymbolRefsPoolOptions): Promise<Hy
         // The declaration seed and the implementations still run, so the pool
         // keeps contributing what it can and the skip is a recorded decision
         // rather than an absence of rows.
-        const [refsResult, implsResult] = await Promise.allSettled([
+        const lspCalls = Promise.allSettled([
             refsSkipped || !opts.lspClient
                 ? Promise.resolve([] as Location[])
                 : opts.lspClient.findReferencingSymbols(callPath, declRel, opts.maxRefs),
@@ -236,8 +275,16 @@ export async function runSymbolRefsPool(opts: SymbolRefsPoolOptions): Promise<Hy
                 ? opts.lspClient.findImplementations(callPath, declRel, opts.maxImpls)
                 : Promise.resolve([] as Location[]),
         ]);
-        if (refsResult.status === 'fulfilled') refs = refsResult.value;
-        if (implsResult.status === 'fulfilled') impls = implsResult.value;
+        if (opts.lspClient && opts.onLspCalls) opts.onLspCalls(lspCalls);
+        const budget = opts.lspClient && opts.lspBudgetMs && opts.lspBudgetMs > 0 ? opts.lspBudgetMs : 0;
+        const settled = budget > 0 ? await withinBudget(lspCalls, budget) : await lspCalls;
+        if (settled === null) {
+            lspOverBudget = true;
+        } else {
+            const [refsResult, implsResult] = settled;
+            if (refsResult.status === 'fulfilled') refs = refsResult.value;
+            if (implsResult.status === 'fulfilled') impls = implsResult.value;
+        }
     }
 
     if (declChunks.length === 0 && refs.length === 0 && impls.length === 0) {
@@ -327,7 +374,8 @@ export async function runSymbolRefsPool(opts: SymbolRefsPoolOptions): Promise<Hy
                     // there was never a call to skip. Recording one would
                     // over-report hop-2 frequency skips in the diagnostics of
                     // every run made with the language server off.
-                    !opts.lspClient || skipReferences(seed.symbolName, 2)
+                    // A pool past its budget makes no further language-server call.
+                    !opts.lspClient || lspOverBudget || skipReferences(seed.symbolName, 2)
                         ? Promise.resolve([] as Location[])
                         : opts.lspClient.findReferencingSymbols(seed.symbolName, seed.relativePath, maxHop2Refs),
                 ),
@@ -366,9 +414,11 @@ export async function runSymbolRefsPool(opts: SymbolRefsPoolOptions): Promise<Hy
     // answered nothing or was never asked. A run made with SYMBOL_REFS_LSP=false
     // has to be readable as such from its own log, so the two say different
     // things.
-    const lspLogPart = opts.lspClient
-        ? `lsp(refs=${refs.length}, impls=${impls.length})`
-        : 'lsp(off)';
+    const lspLogPart = !opts.lspClient
+        ? (opts.lspSkipped ? `lsp(skipped: ${opts.lspSkipped})` : 'lsp(off)')
+        : lspOverBudget
+            ? `lsp(over budget ${opts.lspBudgetMs}ms)`
+            : `lsp(refs=${refs.length}, impls=${impls.length})`;
 
     if (orderedChunkIds.length === 0) {
         console.log(`[Context] 🔍 symbol-refs pool: symbol="${lspName}" → decl=${declIdCount}, index(refs=${indexRefIds.length}, impls=${indexImplIds.length}), ${lspLogPart}, hop2=0 → 0 chunks (no Milvus matches)`);

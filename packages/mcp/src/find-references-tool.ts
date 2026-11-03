@@ -28,7 +28,7 @@ export const RELATION_LABELS: Record<ReferenceRelation, string> = {
 // causes behind a missing edge were separated on 2026-09-20 (vocabulary gate 57
 // of 281 labelled pairs, extractor 2) and belong in the run record, not in a
 // tool description an agent reads as fact.
-export const FIND_REFERENCES_DESCRIPTION = `Ask the index directly which code rows reference a symbol, instead of ranking for them. Given a symbol NAME (not a question), returns the rows whose \`mentioned_symbols\` include it, whose \`extends\` is it, or whose \`implements\` include it — grouped by relation, one entry per file, each with line ranges and a \`Chunk-ID\` you can pass to expand_context for the body.
+export const FIND_REFERENCES_DESCRIPTION = `Ask the index directly which code rows reference a symbol, instead of ranking for them. Given a symbol NAME (not a question), returns the rows whose \`mentioned_symbols\` include it, whose \`extends\` is it, or whose \`implements\` include it — grouped by relation, one entry per file, each with line ranges and a \`Chunk-ID\`; for a row's body, hand its file and symbol to Serena.
 
 Use it for "what depends on / uses / extends / implements X" once you know the exact symbol name — search_code ranks passages by how much they LOOK like an answer, and a file that merely uses a symbol does not, which is why those questions retrieve badly.
 
@@ -115,7 +115,7 @@ export function formatReferences(answer: FindReferencesAnswer, scope: string[] |
     }
 
     let text = `find_references \`${answer.symbol}\`${scopeLine} — ${totals} (files)\n`;
-    text += `Index edges only: no ranking, no score. Pass a Chunk-ID to expand_context for the body.\n`;
+    text += `Index edges only: no ranking, no score. For a row's body, hand its file and symbol to Serena.\n`;
     if (answer.limitClampedFrom !== null) {
         text += `Note: \`limit\` ${answer.limitClampedFrom} is outside the allowed range; ${answer.limit} files per relation were used.\n`;
     }

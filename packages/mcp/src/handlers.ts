@@ -743,6 +743,8 @@ export class ToolHandlers {
     }
 
     public async handleSearchCode(args: any) {
+        // pool-waits-for-the-language-server-within-a-budget: the server-side time a call took, recorded.
+        const startedAt = Date.now();
         const { path: codebasePath, query, limit = 10, extensionFilter, shapeHint, categories } = args;
         // Shared clamp (infra/lib/search-shared.js): a positive integer capped
         // at the shared maximum, anything else the default 10.
@@ -1000,7 +1002,17 @@ export class ToolHandlers {
             // Format results — shaped by the shared shaper (`excerptChars: 0`
             // keeps structuredContent exactly the pre-sharing field set); the
             // markdown rendering below stays this tool's own and byte-identical.
-            const structuredResults = searchShared.shapeSearchResults(searchResults, provenanceContext, { excerptChars: 0 });
+            // agent-receives-search-passages: shaped once, with the passage; the text
+            // rendering below reads only each row's provenance from it.
+            const structuredResults = searchShared.shapeSearchResults(searchResults, provenanceContext, { excerptChars: searchShared.AGENT_PASSAGE_CHARS + 1 });
+            // One request id for the text, the structured result and the usage
+            // record — generated up front, and never able to fail the search.
+            let requestId: string | null = null;
+            try {
+                requestId = isUsageLogEnabled() ? newRequestId() : null;
+            } catch (idErr: any) {
+                console.error(`[USAGE-LOG] request id failed: ${idErr?.message ?? idErr}`);
+            }
             const formattedResults = searchResults.map((result: any, index: number) => {
                 const location = `${result.relativePath}:${result.startLine}-${result.endLine}`;
                 const context = truncateContent(result.content, 5000);
@@ -1084,13 +1096,13 @@ export class ToolHandlers {
             // best-effort, and fully guarded — when logging is disabled the
             // response is byte-identical to the pre-change format and no work is
             // done; a logging throw can never reach the tool result.
-            if (isUsageLogEnabled()) {
+            if (requestId) {
                 try {
-                    const requestId = newRequestId();
                     resultMessage = `Request-ID: ${requestId}\n${resultMessage}`;
                     logRetrieval({
                         request_id: requestId,
                         tool: "search_code",
+                        duration_ms: Date.now() - startedAt,
                         codebase: relativise(searchCodebasePath),
                         query,
                         ...(filterExpr ? { extensionFilter } : {}),
@@ -1117,12 +1129,27 @@ export class ToolHandlers {
                     type: "text",
                     text: resultMessage
                 }],
-                structuredContent: {
+                // agent-receives-search-passages: a client may show the model
+                // ONLY this object (Claude Code does), so it carries what the
+                // text carries: passages, bands, confidence, candidate symbols,
+                // the request id; provenance once per source.
+                structuredContent: searchShared.agentSearchResult({
                     query,
                     categories: scopedCategories || null,
-                    registry_diagnostic: provenanceContext.diagnostic,
-                    results: structuredResults,
-                }
+                    registryDiagnostic: provenanceContext.diagnostic,
+                    shaped: structuredResults,
+                    notes: [
+                        ...(indexingStatusMessage ? [indexingStatusMessage.trim()] : []),
+                        ...(searchCodebasePath !== absolutePath && !usingGeneration ? [`Requested path '${absolutePath}' is covered by indexed codebase '${searchCodebasePath}'.`] : []),
+                        ...(isIndexing ? ['This codebase is still being indexed. More results may become available as indexing progresses.'] : []),
+                    ],
+                    bandOf: confidenceBand,
+                    confidence: topBand
+                        ? { band: topBand, top_score: ((searchResults[0] as any).score as number).toFixed(3), line: confidenceLine(topBand, ((searchResults[0] as any).score as number).toFixed(3)).trim() }
+                        : null,
+                    candidateSymbols: Array.isArray((searchResults[0] as any)?.candidateSymbols) ? (searchResults[0] as any).candidateSymbols : [],
+                    requestId,
+                })
             };
         } catch (error) {
             // Check if this is the collection limit error
@@ -1160,6 +1187,7 @@ export class ToolHandlers {
      * gracefully when the side-index is absent.
      */
     public async handleExpandContext(args: any) {
+        const startedAt = Date.now();
         const { path: codebasePath, chunk_id, edge_types, limit } = args ?? {};
 
         if (typeof chunk_id !== "string" || chunk_id.trim().length === 0) {
@@ -1269,6 +1297,7 @@ export class ToolHandlers {
                     logRetrieval({
                         request_id: requestId,
                         tool: "expand_context",
+                        duration_ms: Date.now() - startedAt,
                         codebase: relativise(searchCodebasePath),
                         seed_chunk_id: seedId,
                         ...(edgeFilter ? { edge_types: Array.from(edgeFilter) } : {}),

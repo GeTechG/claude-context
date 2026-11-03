@@ -1100,11 +1100,27 @@ export class Context {
             // that it degrades to a no-op rather than failing the query. A latch
             // that failed the whole hybrid search would trade a leaked transport
             // for a lost answer.
-            const lspClient = this.getSymbolRefsLspEnabled() ? this.getOrCreateSymbolRefsLspClient() : null;
+            // pool-waits-for-the-language-server-within-a-budget: the language
+            // server answers one call at a time for every session this process
+            // serves; past SYMBOL_REFS_LSP_MAX_INFLIGHT pools waiting on it, a
+            // new pool resolves from the index alone instead of queueing.
+            const lspWanted = this.getSymbolRefsLspEnabled();
+            const maxInFlight = this.getSymbolRefsLspMaxInFlight();
+            const lspBusy = lspWanted && maxInFlight > 0 && this.symbolRefsLspInFlight >= maxInFlight;
+            const lspClient = lspWanted && !lspBusy ? this.getOrCreateSymbolRefsLspClient() : null;
+            // The slot is held until the language-server calls SETTLE, not until the pool
+            // returns: a pool past its budget returns while its calls still sit in the
+            // server's queue, and releasing then would let the queue grow past the cap.
+            let lspCalls: Promise<unknown> | null = null;
+            if (lspClient) this.symbolRefsLspInFlight += 1;
+            try {
             return await runSymbolRefsPool({
                 query: subject,
                 parsed,
                 lspClient,
+                lspBudgetMs: this.getSymbolRefsLspBudgetMs(),
+                onLspCalls: (calls) => { lspCalls = calls; },
+                ...(lspBusy ? { lspSkipped: `busy, ${this.symbolRefsLspInFlight} in flight` } : {}),
                 vectorDatabase: this.vectorDatabase,
                 collection: collectionName,
                 scopeFilter,
@@ -1131,6 +1147,13 @@ export class Context {
                     }
                 },
             });
+            } finally {
+                if (lspClient) {
+                    const release = () => { this.symbolRefsLspInFlight -= 1; };
+                    if (lspCalls) (lspCalls as Promise<unknown>).then(release, release);
+                    else release();
+                }
+            }
         } catch (err) {
             console.warn(`[Context] ⚠️ symbol-refs pool failed: ${err}`);
             return [];
@@ -1415,6 +1438,25 @@ export class Context {
         return this.getPositiveIntFromEnv('SYMBOL_REFS_LSP_TIMEOUT_MS', 1500);
     }
 
+    // pool-waits-for-the-language-server-within-a-budget: both default to 0 = no
+    // bound, the behaviour before. A non-integer or negative value is no bound.
+    private getNonNegativeIntEnv(name: string): number {
+        const raw = (envManager.get(name) || '').trim();
+        const n = Number(raw);
+        return raw !== '' && Number.isInteger(n) && n > 0 ? n : 0;
+    }
+
+    private getSymbolRefsLspBudgetMs(): number {
+        return this.getNonNegativeIntEnv('SYMBOL_REFS_LSP_BUDGET_MS');
+    }
+
+    private getSymbolRefsLspMaxInFlight(): number {
+        return this.getNonNegativeIntEnv('SYMBOL_REFS_LSP_MAX_INFLIGHT');
+    }
+
+    /** Pools of this process currently holding language-server calls. */
+    private symbolRefsLspInFlight = 0;
+
     private getSymbolRefsMaxReferences(): number {
         return this.getPositiveIntFromEnv('SYMBOL_REFS_MAX_REFERENCES', 20);
     }
@@ -1651,23 +1693,37 @@ export class Context {
      * hit the cache without re-reading disk. A one-shot banner records the
      * reason so operators can grep the MCP log.
      */
+    /**
+     * serve-expand-context-from-the-served-index: which prose graph this process reads.
+     * `PROSE_GRAPH_FILE` names one explicitly — a served version names its own
+     * (`<version dir>/prose-graph.json`, through its manifest's serve settings), so the
+     * graph describes the index the process serves. Unset resolves to the codebase's own
+     * `.prose-graph.json`, unchanged. This overrides ONLY the loader's path.
+     */
+    public getProseGraphPath(codebasePath: string): string {
+        const override = (envManager.get('PROSE_GRAPH_FILE') || '').trim();
+        return override ? path.resolve(override) : path.join(codebasePath, '.prose-graph.json');
+    }
+
     private loadProseGraphIndex(codebasePath: string): ProseGraphIndex | null {
-        if (this.proseGraphIndexCache.has(codebasePath)) {
-            return this.proseGraphIndexCache.get(codebasePath) ?? null;
+        // Keyed by the RESOLVED side path (as the symbol graph is): two codebases that
+        // resolve to one file share the parse.
+        const sidePath = this.getProseGraphPath(codebasePath);
+        if (this.proseGraphIndexCache.has(sidePath)) {
+            return this.proseGraphIndexCache.get(sidePath) ?? null;
         }
-        const sidePath = path.join(codebasePath, '.prose-graph.json');
         const bannerOnce = (msg: string, warn = false): void => {
             if (this.proseGraphStartupBannerLogged.has(sidePath)) return;
             this.proseGraphStartupBannerLogged.add(sidePath);
             if (warn) console.warn(msg); else console.log(msg);
         };
         if (!fs.existsSync(sidePath)) {
-            this.proseGraphIndexCache.set(codebasePath, null);
+            this.proseGraphIndexCache.set(sidePath, null);
             bannerOnce('[Context] 🪢 prose-graph index not loaded: side-file missing; PROSE_GRAPH_EXPAND ignored', true);
             return null;
         }
         const idx = ProseGraphIndex.load(sidePath);
-        this.proseGraphIndexCache.set(codebasePath, idx);
+        this.proseGraphIndexCache.set(sidePath, idx);
         if (idx) {
             bannerOnce(`[Context] 🪢 prose-graph expansion: enabled, ${idx.nodeCount} nodes / ${idx.edgeCount} edges (version ${idx.version}) from ${sidePath}`);
         } else {
