@@ -116,15 +116,9 @@ Search the indexed corpus. Omit \`path\` for the local knowledge base.
 - A list of descriptive words is scored near zero by the reranker even when the right passage is found. Two topics are two calls.
 - Exact identifiers you already know (\`CanvasItem.z_index\`, \`move_and_slide\`) are a good query, alone, a few together, or inside the sentence.
 
-🎯 **When to Use**:
-This tool is versatile and can be used before completing various tasks to retrieve relevant context:
-- **Code search**: Find specific functions, classes, or implementations
-- **Context-aware assistance**: Gather relevant code context before making changes
-- **Issue identification**: Locate problematic code sections or bugs
-- **Code review**: Understand existing implementations and patterns
-- **Refactoring**: Find all related code pieces that need to be updated
-- **Feature development**: Understand existing architecture and similar implementations
-- **Duplicate detection**: Identify redundant or duplicated code patterns across the codebase
+🎯 **What is indexed**:
+- Documentation, books, guides and the code examples inside them: how an API is meant to be used, concepts, tutorials.
+- **Source code is not in this index.** To find where a class, function or method is declared, use \`find_symbol\` / \`file_outline\` when they are offered, then read or grep the files under the knowledge root they name.
 
 ✨ **Usage Guidance**:
 - If the codebase is not indexed, this tool will return a clear error message indicating that indexing is required first.
