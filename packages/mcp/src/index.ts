@@ -33,6 +33,7 @@ import { SnapshotManager } from "./snapshot.js";
 import { SyncManager } from "./sync.js";
 import { ToolHandlers } from "./handlers.js";
 import { findReferencesEnabled, findReferencesTools } from "./find-references-tool.js";
+import { symbolTableToolsEnabled, symbolTableTools, handleSymbolTableTool } from "./symbol-table-tool.js";
 
 // index-versions: the serving pointer overlays the .mcp.json defaults and is
 // re-read (one stat) before every tool call and health check, so a swap reaches
@@ -338,6 +339,9 @@ This tool is versatile and can be used before completing various tasks to retrie
                     // flips FIND_REFERENCES_TOOL in chat; rollback is the
                     // switch off.
                     ...(findReferencesTools() as any[]),
+                    // code-navigation-by-symbol-table: find_symbol and file_outline over the served
+                    // version's parsed declaration table, off until SYMBOL_TABLE_TOOLS is on.
+                    ...(symbolTableTools() as any[]),
                 ]
             };
         });
@@ -357,6 +361,10 @@ This tool is versatile and can be used before completing various tasks to retrie
                 case "find_references":
                     if (!findReferencesEnabled()) throw new Error(`Unknown tool: ${name}`);
                     return await this.toolHandlers.handleFindReferences(args);
+                case "find_symbol":
+                case "file_outline":
+                    if (!symbolTableToolsEnabled()) throw new Error(`Unknown tool: ${name}`);
+                    return await handleSymbolTableTool(name, args);
                 case "record_answer":
                     return await this.toolHandlers.handleRecordAnswer(args);
                 case "clear_index":
