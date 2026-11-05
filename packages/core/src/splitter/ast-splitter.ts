@@ -187,7 +187,7 @@ function isCommentOrImport(node: Parser.SyntaxNode): boolean {
 }
 
 export function isDocComment(text: string): boolean {
-    return /^(\/\*\*(?![\/*])|\/\*!|\/\/\/(?!\/)|\/\/!|\(\*\*(?![)*])|##(?!#))/.test(text.trimStart());
+    return /^(\/\*\*(?![/*])|\/\*!|\/\/\/(?!\/)|\/\/!|\(\*\*(?![)*])|##(?!#))/.test(text.trimStart());
 }
 
 /**
@@ -974,6 +974,7 @@ export class AstCodeSplitter implements Splitter {
             const names = decl.chunk.metadata.mentioned_symbols ?? [];
             const skeletons: CodeChunk[] = groups.map((g) => {
                 const content = g.text.trim();
+                // eslint-disable-next-line @typescript-eslint/no-unused-vars -- dropped from the skeleton's metadata
                 const { mentioned_symbols: _unused, ...metadata } = decl.chunk.metadata;
                 const held = names.filter((name) => new RegExp(`(^|[^A-Za-z0-9_$])${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}($|[^A-Za-z0-9_$])`).test(content));
                 return {

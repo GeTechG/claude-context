@@ -27,12 +27,11 @@ import { MilvusVectorDatabase } from "@zilliz/claude-context-core";
 
 // Import our modular components
 import { createMcpConfig, logConfigurationSummary, showHelpMessage, ContextMcpConfig } from "./config.js";
-import { createEmbeddingInstance, createProseEmbeddingInstance, logEmbeddingProviderInfo } from "./embedding.js";
+import { createEmbeddingInstance, logEmbeddingProviderInfo } from "./embedding.js";
 import { createRerankerInstance } from "./reranker.js";
 import { SnapshotManager } from "./snapshot.js";
 import { SyncManager } from "./sync.js";
 import { ToolHandlers } from "./handlers.js";
-import { findReferencesEnabled, findReferencesTools } from "./find-references-tool.js";
 import { symbolTableToolsEnabled, symbolTableTools, handleSymbolTableTool } from "./symbol-table-tool.js";
 
 // index-versions: the serving pointer overlays the .mcp.json defaults and is
@@ -59,10 +58,6 @@ class ContextMcpServer {
         const embedding = createEmbeddingInstance(config);
         logEmbeddingProviderInfo(config, embedding);
 
-        // prose-embedding-swap: optional distinct prose-pool dense embedder.
-        // undefined → prose shares `embedding` (default bge-m3, byte-identical).
-        const proseEmbedding = createProseEmbeddingInstance(config);
-
         // Initialize vector database
         const vectorDatabase = this.vectorDatabase = new MilvusVectorDatabase({
             address: config.milvusAddress,
@@ -75,7 +70,6 @@ class ContextMcpServer {
         // Initialize Claude Context
         this.context = new Context({
             embedding,
-            ...(proseEmbedding && { proseEmbedding }),
             vectorDatabase,
             collectionNameOverride: config.collectionNameOverride,
             ...(reranker && { reranker })
@@ -334,11 +328,6 @@ This tool is versatile and can be used before completing various tasks to retrie
                             required: ["answer", "request_ids"]
                         }
                     },
-                    // find-references-as-a-tool D6: off by default. The
-                    // agent-visible surface does not change until the owner
-                    // flips FIND_REFERENCES_TOOL in chat; rollback is the
-                    // switch off.
-                    ...(findReferencesTools() as any[]),
                     // code-navigation-by-symbol-table: find_symbol and file_outline over the served
                     // version's parsed declaration table, off until SYMBOL_TABLE_TOOLS is on.
                     ...(symbolTableTools() as any[]),
@@ -358,9 +347,6 @@ This tool is versatile and can be used before completing various tasks to retrie
                     return await this.toolHandlers.handleSearchCode(args);
                 case "expand_context":
                     return await this.toolHandlers.handleExpandContext(args);
-                case "find_references":
-                    if (!findReferencesEnabled()) throw new Error(`Unknown tool: ${name}`);
-                    return await this.toolHandlers.handleFindReferences(args);
                 case "find_symbol":
                 case "file_outline":
                     if (!symbolTableToolsEnabled()) throw new Error(`Unknown tool: ${name}`);

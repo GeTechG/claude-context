@@ -165,9 +165,6 @@ describe('Context — pre-rerank candidate dump', () => {
         // there — survival follows the returned list, not the staged order.
         ctx.flushPreRerankCandidateDump([semanticRow('r', 9), semanticRow('a', 8)], {
             topK: 10,
-            rerankerBypassed: false,
-            reservedBridgeSlots: 0,
-            reservedRefSlots: 0,
             multiQuery: true,
         });
 
@@ -189,31 +186,24 @@ describe('Context — pre-rerank candidate dump', () => {
         expect(ctx.pendingCandidateDump).toBeNull();
     });
 
-    it('states the cut survival was measured at, and whether the reranker ran', () => {
+    it('states the cut survival was measured at', () => {
         const ctx = makeCtx();
         process.env.CANDIDATE_LOG_DIR = dir;
-        process.env.CANDIDATE_LOG_QID = 'bypassed';
+        process.env.CANDIDATE_LOG_QID = 'cut';
         ctx.candidateProvenance = new Map();
 
         ctx.maybeStagePreRerankCandidates('haxe.Json.parse', [semanticRow('a', 0.02)]);
         ctx.flushPreRerankCandidateDump([semanticRow('a', 9)], {
             topK: 10,
-            rerankerBypassed: true,
-            reservedBridgeSlots: 2,
-            reservedRefSlots: 1,
             multiQuery: true,
         });
 
-        const payload = JSON.parse(fs.readFileSync(path.join(dir, 'bypassed.json'), 'utf8'));
+        const payload = JSON.parse(fs.readFileSync(path.join(dir, 'cut.json'), 'utf8'));
         // topK is what `survived` means; RERANKER_OUTPUT_K is a different
         // number and is recorded separately so the two cannot be confused.
         expect(payload.topK).toBe(10);
-        expect(payload.rerankerBypassed).toBe(true);
-        expect(payload.reservedBridgeSlots).toBe(2);
-        expect(payload.reservedRefSlots).toBe(1);
         expect(payload.multiQuery).toBe(true);
         expect(payload).toHaveProperty('rerankerOutputK');
-        expect(payload).toHaveProperty('graphExpand');
         expect(payload).toHaveProperty('proseGraphExpand');
     });
 
@@ -231,7 +221,7 @@ describe('Context — pre-rerank candidate dump', () => {
         };
         ctx.maybeStagePreRerankCandidates('q', [semanticRow('c1', 0.02)]);
         ctx.flushPreRerankCandidateDump([semanticRow('c1', 9)], {
-            topK: 10, rerankerBypassed: false, reservedBridgeSlots: 0, reservedRefSlots: 0, multiQuery: true,
+            topK: 10, multiQuery: true,
         });
         const payload = JSON.parse(fs.readFileSync(path.join(dir, 'pools.json'), 'utf8'));
         expect(payload.candidates.map((c: any) => c.chunk_id)).toEqual(['c1']);
@@ -261,9 +251,6 @@ describe('Context — pre-rerank candidate dump', () => {
 
         ctx.flushPreRerankCandidateDump([semanticRow('a', 9)], {
             topK: 10,
-            rerankerBypassed: false,
-            reservedBridgeSlots: 0,
-            reservedRefSlots: 0,
             multiQuery: true,
         });
         expect(fs.readdirSync(dir)).toEqual([]);

@@ -46,6 +46,7 @@ class RecordingSplitter implements Splitter {
                 endLine: code.split('\n').length,
                 language,
                 filePath,
+                content_type: 'doc',
             },
         }];
     }
@@ -104,7 +105,8 @@ describe('Context request-scoped splitters', () => {
     it('uses a request-scoped splitter for indexing without replacing the context splitter', async () => {
         const project = path.join(tempRoot, 'project');
         await fs.mkdir(project);
-        await fs.writeFile(path.join(project, 'index.ts'), 'const value = 1;');
+        // remove-code-from-the-index: only prose is split, so the file is markdown.
+        await fs.writeFile(path.join(project, 'index.md'), 'const value = 1;');
 
         const vectorDatabase = createVectorDatabase();
         const contextSplitter = new RecordingSplitter('context');

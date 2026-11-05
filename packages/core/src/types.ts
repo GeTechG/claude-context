@@ -18,11 +18,6 @@ export interface SemanticSearchResult {
     symbol_kind?: string;
     parent_symbol?: string;
     heading_path?: string[];
-    // Phase 3: candidate symbol names extracted from the full result pool.
-    // Populated only on the first element of the result array (a denormalised
-    // list that belongs to the response, not the chunk). MCP handlers lift it
-    // out into the JSON response. Older clients ignore it without harm.
-    candidateSymbols?: string[];
     // index-class-skeletons-and-dedup-clones-across-paths: a class skeleton, whose text holds
     // no member body, so it never stands for the rows its range spans in the overlap dedup.
     skeleton?: boolean;
@@ -39,8 +34,7 @@ export interface SemanticSearchResult {
     extends?: string;
     implements?: string[];
     mentioned_symbols?: string[];
-    // rag-graph-comparison-bridge: which retrieval pool injected the chunk.
-    // Set only by pools that need downstream identification (currently the
-    // comparison bridge sets `comparisonBridge`). Older clients ignore it.
+    // Which expansion pool injected the chunk: `proseGraph` when the prose-graph
+    // expansion brought it in. Older clients ignore it.
     pool?: string;
 }

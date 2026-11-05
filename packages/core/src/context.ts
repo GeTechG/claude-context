@@ -36,22 +36,13 @@ import {
     assertChunkContextCoverage,
     resolveChunkContextFilePath,
 } from './utils/chunk-context-header';
-import { classifyQuery, weightsForIntent, parseQualifiedName, parseSingleSymbol, isComparisonShape } from './search/query-classifier';
+import { classifyQuery, weightsForIntent } from './search/query-classifier';
 import { routeQuery, ChannelWeights, QueryShape } from './search/query-router';
-import { buildSymbolFilter } from './search/symbol-routing';
-import { GraphIndex, collectGraphCandidateIds, derivePackageFromPath } from './search/graph-expansion';
 import { ProseGraphIndex, collectProseGraphCandidateIds } from './search/prose-graph-expansion';
-import { buildComparisonBridgePool } from './search/comparison-bridge';
-import { SerenaLspClient } from './search/serena-lsp-client';
-import { runSymbolRefsPool, SymbolRefsParsed } from './search/symbol-refs-pool';
-import { createSymbolFrequencyGate, loadSymbolFrequencyTable, SymbolFrequencyGate } from './search/symbol-frequency';
-import { findReferences, FindReferencesAnswer } from './search/find-references';
-import { ReferenceRelation } from './search/symbol-index-refs';
 import { applyRewriting, RewriteFlags, RewriteResult } from './search/query-rewrite';
 import { demoteProseOutsideNamedFamilies, NamedFamilyResolver, NamedFamilyDemotion } from './search/named-family-demotion';
 import { isRelationalQuery } from './search/relational-query';
 import { Reranker } from './reranker';
-import { extractCandidateSymbols } from './enrichment';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as crypto from 'crypto';
@@ -65,47 +56,6 @@ import { FileSynchronizer } from './sync/synchronizer';
 function droppedCount(result: InsertResult | void): number {
     return result && Array.isArray(result.dropped) ? result.dropped.length : 0;
 }
-
-// rag-graph-layer Phase 2: in-memory accumulator that records, per chunk
-// emitted during an indexCodebase run, just enough fields to build the
-// cross-domain side-index without re-querying Milvus. `code` chunks contribute
-// canonical entries; `doc`/`code_example` chunks contribute reverse-mention
-// edges via their mentioned_symbols.
-interface GraphAccumulatorChunk {
-    chunkId: string;
-    relativePath: string;
-    contentType: string | undefined;
-    symbolName: string | undefined;
-    mentionedSymbols: string[] | undefined;
-    // rag-graph-comparison-bridge v3-2: additional fields captured per chunk
-    // so the side-builder can derive qualified_name + supertype edges without
-    // re-querying Milvus.
-    parentSymbol?: string;
-    extendsName?: string;
-    implementsList?: string[];
-    // rag-graph-abstract-typedef-edges v3-3: Haxe abstract / typedef relations
-    // feed the new `by_abstract_underlying` / `by_typedef_alias` side-index
-    // buckets and per-symbol forward attributes used by the comparison bridge.
-    abstractUnderlying?: string[];
-    typedefAlias?: string;
-}
-
-class GraphAccumulator {
-    private chunks: GraphAccumulatorChunk[] = [];
-
-    add(entry: GraphAccumulatorChunk): void {
-        this.chunks.push(entry);
-    }
-
-    snapshot(): readonly GraphAccumulatorChunk[] {
-        return this.chunks;
-    }
-}
-
-// rag-graph-comparison-bridge: helper moved to ./search/graph-expansion.ts as
-// `derivePackageFromPath` so the bridge module can import it without a
-// circular dep on context.ts. Re-exported here for completeness.
-export { derivePackageFromPath } from './search/graph-expansion';
 
 function parseHeadingPath(raw: string | undefined): string[] | undefined {
     if (!raw) return undefined;
@@ -132,22 +82,13 @@ function parseStringArray(raw: string | undefined): string[] | undefined {
     }
 }
 
-// reserve-slots-for-reference-chunks (review): the markers a pool may claim a
-// chunk with. A partition asked for a marker nobody sets reserves nothing,
-// which reads exactly like "the pool did not fire" — a union turns that typo
-// into a compile error for free.
-type PoolMarker = 'comparisonBridge' | 'symbolRefs' | 'proseGraph';
-
-const CODE_DOMAIN_FILTER = `content_type in ["code","docstring"]`;
-const DOC_DOMAIN_FILTER = `content_type in ["doc","code_example"]`;
-const CODE_DOMAIN_TYPES = new Set(['code', 'docstring']);
-const DOC_DOMAIN_TYPES = new Set(['doc', 'code_example']);
-
-// Phase 0+ guarantee-slot threshold: if neither domain has at least this many
-// hits in top-N when reranker is off, the floors below kick in to defend
-// against RRF dropping a whole domain off the page.
-const DEFAULT_GUARANTEE_CODE = 5;
-const DEFAULT_GUARANTEE_DOC = 5;
+// remove-code-from-the-index (D2): the only content types the index holds. A code file is
+// walked (the snapshot lists it, for the symbol table) but never chunked, and an insert of
+// any other type is refused rather than written into the prose collection.
+const PROSE_CONTENT_TYPES = new Set(['doc', 'code_example']);
+// The languages a file is split for: markdown and reStructuredText, and XML that renders as a
+// class reference (any other XML is skipped in `splitFileForIndex`).
+const PROSE_LANGUAGES = new Set(['markdown', 'rst', 'xml']);
 
 /**
  * sweep-symbol-refs-pool-weight: one row of the pre-rerank candidate dump
@@ -195,7 +136,7 @@ let learnedSparseDrop: { raw: string; ratio: number } | null = null;
 const warnedRerankerPassagePath = new Set<string>();
 export type RerankerPassagePathMode = 'off' | 'on' | 'unless_relational';
 
-// Outer weighted-RRF smoothing constant for cross-pool merge (code/doc).
+// Outer weighted-RRF smoothing constant for the merge of the doc pool with the prose-graph pool.
 // Smaller k = more weight on top ranks of each pool. Tunable via RRF_K env.
 const DEFAULT_RRF_K = 60;
 
@@ -205,22 +146,15 @@ const DEFAULT_RRF_K = 60;
 // emitted by buildRequests (dense, sparse_bm25, sparse_learned).
 const DEFAULT_MILVUS_RRF_K = 100;
 
-// rag-graph-layer Phase 3.5: graph-pool weight in the outer weighted RRF.
-// Lower than code/doc weights (1.0..1.5) by design — soft-bias rather
-// than dominate the merge.
-const DEFAULT_GRAPH_POOL_WEIGHT = 0.6;
-
-// rag-graph-layer Phase 3.5: top-K of the *pre-graph* primary RRF that
-// becomes seed material for the graph-expansion module. Aligned with
-// RERANKER_INPUT_K so we never expand beyond the reranker's working set.
-const DEFAULT_GRAPH_SEED_K = 50;
-
 // prose-graph-deterministic §4.3: prose-graph-pool weight + seed-K in the
 // outer weighted RRF (mirror the GRAPH_* defaults). Active only when
 // PROSE_GRAPH_EXPAND=true.
 const DEFAULT_PROSE_GRAPH_POOL_WEIGHT = 0.6;
 const DEFAULT_PROSE_GRAPH_SEED_K = 50;
 
+// remove-code-from-the-index (D2): the code extensions stay WALKED. The snapshot
+// (merkle.json) is the file list the symbol table and the code locator are built from, so a
+// code file is recorded there; `splitFileForIndex` then yields no chunk for it.
 const DEFAULT_SUPPORTED_EXTENSIONS = [
     // Programming languages
     '.ts', '.tsx', '.js', '.jsx', '.py', '.java', '.cpp', '.c', '.h', '.hpp',
@@ -301,14 +235,10 @@ const DEFAULT_IGNORE_PATTERNS = [
 
 export interface ContextConfig {
     embedding?: Embedding;
-    // prose-embedding-swap: optional second dense embedder for the prose
-    // pool (`hybrid_v6_prose_<hash>`) under SPLIT_COLLECTIONS=true. When
-    // omitted (or === `embedding`), prose chunks/queries use the same
-    // embedder as code → behavior is byte-identical to pre-change v6.
-    // The prose embedder MUST share the learned-sparse sidecar (its /sparse
-    // call ignores `model`), so its EmbeddingVector still carries the shared
-    // learned-sparse lexical_weights for the prose pool's sparse channel.
-    proseEmbedding?: Embedding;
+    // remove-code-from-the-index (D3): the index has one embedder, `embedding` — the prose
+    // dense model. A second (prose) embedder is refused at construction, so a caller written
+    // for the two-collection index fails loudly instead of embedding with the wrong model.
+    proseEmbedding?: never;
     vectorDatabase?: VectorDatabase;
     codeSplitter?: Splitter;
     supportedExtensions?: string[];
@@ -323,9 +253,6 @@ export class Context {
     private static readonly MAX_COLLECTION_NAME_LENGTH = 255;
 
     private embedding: Embedding;
-    // prose-embedding-swap: distinct prose-pool dense embedder, or undefined
-    // when the prose pool shares the code embedder (the default).
-    private proseEmbedding?: Embedding;
     private vectorDatabase: VectorDatabase;
     private codeSplitter: Splitter;
     private supportedExtensions: string[];
@@ -335,12 +262,6 @@ export class Context {
     private warnedOverrideSanitization = new Set<string>();
     private synchronizers = new Map<string, FileSynchronizer>();
     private reranker?: Reranker;
-    // Phase 3: per-run bootstrap of the symbol vocabulary. Populated during
-    // indexCodebase, written to <codebasePath>/.symbols-vocab.json at the
-    // end, then nulled. Search-time vocab loading is independent of this
-    // (see loadSymbolVocabulary below).
-    private indexedSymbols: Set<string> | null = null;
-    private symbolVocabCache = new Map<string, ReadonlySet<string> | null>();
     // sweep-symbol-refs-pool-weight: provenance for the pre-rerank candidate
     // dump. weightedRrfMerge keeps only id -> summed score, so a dumped
     // candidate cannot otherwise say which pool put it into the reranker's
@@ -361,22 +282,6 @@ export class Context {
     // Armed and reset with candidateProvenance.
     private candidateDomainPools: Record<string, { subject: string; chunk_id: string | null; relativePath: string; startLine: number; endLine: number; rank: number }[]> | null = null;
 
-    // rag-graph-layer Phase 2: in-memory accumulator for the cross-domain
-    // graph builder. Populated by processChunkBatch as each chunk gets
-    // assigned its Milvus chunk_id; written out as `.symbols-graph.json`
-    // at the end of indexCodebase. Null outside an active indexing run.
-    private graphAccumulator: GraphAccumulator | null = null;
-    // rag-graph-layer Phase 3: search-time cache of `.symbols-graph.json`.
-    // Loaded lazily on first semanticSearch per codebasePath; null sentinel
-    // stored so we don't re-attempt loading on every query when the file
-    // is absent or malformed.
-    private graphIndexCache = new Map<string, GraphIndex | null>();
-    // Throttle warning rate for stale chunk-id misses (spec scenario
-    // "Side-файл stale"): at most one warning per minute per process.
-    private staleGraphChunkWarnedAt = 0;
-    // rag-graph-layer Phase 3.7: print the wiring banner exactly once per
-    // collection so the MCP log is grep-able for the runtime mode.
-    private graphStartupBannerLogged = new Set<string>();
     // prose-graph-deterministic §4: lazy cached load of `.prose-graph.json`
     // (one per codebase), its stale-chunk warning throttle, and a one-shot
     // startup banner set. Populated only when PROSE_GRAPH_EXPAND=true → at the
@@ -384,50 +289,6 @@ export class Context {
     private proseGraphIndexCache = new Map<string, ProseGraphIndex | null>();
     private staleProseGraphChunkWarnedAt = 0;
     private proseGraphStartupBannerLogged = new Set<string>();
-    // rag-symbol-refs-lsp-pool: lazy-init Serena LSP client (one per
-    // Context instance, reused across queries). Created on the first
-    // pool activation and reused to amortise the SSE handshake.
-    private symbolRefsLspClient: SerenaLspClient | null = null;
-    // local-rag #85: `close()` is a latch. Once it has run this Context creates
-    // no replacement client, so a call that was in flight when it ran cannot
-    // resurrect the transport its owner has already stopped holding.
-    private closed = false;
-    // rag-symbol-refs-multi-hop: print the symbol-refs pool wiring banner
-    // exactly once per process so the MCP log is grep-able for hop mode.
-    private symbolRefsStartupBannerLogged = false;
-    // local-rag #64: the corpus-derived identifier frequency, loaded once per
-    // codebase. A null entry is a corpus with no table, which is a real answer
-    // (every frequency unknown, no bound, today's behaviour) and is cached as
-    // such rather than re-read per query.
-    private symbolFrequencyCache = new Map<string, SymbolFrequencyGate>();
-    // local-rag #64: what the frequency gate did across this process's pool
-    // activations, so a skip is a fact the RUN records rather than only a log
-    // line. Read by the arm drivers into the context artifact's
-    // `symbol_frequency.pool` block; a spec requirement, not diagnostics.
-    // How many skipped subjects the process-lifetime record keeps by name. The
-    // count is unbounded and is what a run is read by; the list is a sample, so
-    // a long-lived MCP server cannot grow it without limit.
-    private static readonly SYMBOL_REFS_SKIP_SAMPLE_CAP = 200;
-    // ship-the-reference-expansion-bound: the shipped policy position the pool
-    // bounds its reference expansion at. Measured, not chosen: the position
-    // #72 nominated and the 7-row probe fired on, priced at $0 in
-    // `infra/cross-corpus-runs/symbol-frequency-bound-2026-09-08/` (the skip
-    // changed no emitted context on either slice while cutting Σ wall 16.3 %
-    // and Serena calls 31 %) and priced for answer quality in
-    // `infra/cross-corpus-runs/symbol-frequency-bound-knob-pair-2026-09-08/`
-    // (whose negative finding is the ORDERING's, now a separate switch). infra
-    // states the same number beside its own resolution
-    // (`infra/lib/symbol-frequency.js`); a test reads both and asserts they
-    // agree, because the two halves cannot import each other.
-    static readonly DEFAULT_SYMBOL_REFS_MAX_SYMBOL_FREQUENCY_QUANTILE = 0.995;
-    private symbolRefsFrequencyRecord: {
-        activations: number;
-        source: string | null;
-        bound_documents: number | null;
-        policy_quantile: number | null;
-        skipped: { symbol: string; document_frequency: number; hop: number }[];
-        skipped_total: number;
-    } = { activations: 0, source: null, bound_documents: null, policy_quantile: null, skipped: [], skipped_total: 0 };
     // pilot-chunk-context-headers: the context file of a `generated` build,
     // loaded once; the header counters of the current indexing run; and the
     // header mode each searched collection records, for the retrieval stamp.
@@ -443,14 +304,10 @@ export class Context {
             ...(envManager.get('OPENAI_BASE_URL') && { baseURL: envManager.get('OPENAI_BASE_URL') })
         });
 
-        // prose-embedding-swap: only retain a distinct prose embedder when it
-        // is actually a different instance from the code embedder. Callers
-        // that pass the same instance (or none) collapse to the legacy path.
-        this.proseEmbedding = (config.proseEmbedding && config.proseEmbedding !== this.embedding)
-            ? config.proseEmbedding
-            : undefined;
-        if (this.proseEmbedding) {
-            console.log(`[Context] 🧬 Prose pool uses a distinct dense embedder: ${this.proseEmbedding.getProvider()}`);
+        // remove-code-from-the-index (D3): one embedder. A separate prose embedder belongs to the
+        // two-collection index; accepting it silently would embed with a model nobody chose.
+        if ((config as { proseEmbedding?: unknown }).proseEmbedding !== undefined) {
+            throw new Error('[Context] proseEmbedding is not accepted: the index is prose only and `embedding` is its one embedder (the prose dense model)');
         }
 
         if (!config.vectorDatabase) {
@@ -501,69 +358,21 @@ export class Context {
     }
 
     /**
-     * local-rag #66: release every client this Context created.
+     * Release every client this Context created. Since remove-code-from-the-index it creates
+     * none — the references pool and its language-server client are gone — so this is a no-op
+     * kept for the embedders that call it after their last query.
      *
-     * The symbol-refs pool creates a `SerenaLspClient` lazily and keeps it for
-     * the process lifetime, and its MCP transport holds a standalone SSE `GET` —
-     * a request that never settles — so its socket stays ref'd and keeps the
-     * host's event loop alive. Without a published disposal every embedder of
-     * this engine either leaks that server-side session on shutdown or reaches
-     * into a private field of ours, which a rebuild can rename with no signal to
-     * them (that is exactly what local-rag's arm drivers had to do in #63).
-     *
-     * Idempotent, and safe when the pool never activated: a process whose
-     * prompts never made a symbol-refs call is the ordinary case. The client's
-     * own `close()` terminates the server session before it closes the socket.
-     * The reference is dropped BEFORE the close is awaited, so a close that
-     * throws still leaves nothing behind.
-     *
-     * local-rag #85: it is a LATCH, not only a disposal. It used to be the
-     * latter, and the discipline that made that safe — "close after your last
-     * query, not beside it" — was prose no embedder could enforce. A call in
-     * flight when `close()` ran is not abandoned, so it takes its ordinary retry
-     * path; that path re-establishes an MCP transport whose standalone SSE `GET`
-     * never settles; and nothing owns it, because the field was already nulled.
-     * The host process is then held by a socket nobody can name, which is #63
-     * arrived at through the method that fixed it. So an activation after
-     * `close()` throws, and the in-flight call ends in a recorded error.
-     *
-     * Deliberately not closed here: the vector database and the embedding.
-     * Neither holds a transport this engine established, which is what this
-     * disposal is for. The vector database is required in the config and is the
-     * caller's; the embedding usually is too, but NOT always — with no
-     * `config.embedding` the constructor builds an `OpenAIEmbedding` of its own,
-     * which publishes no disposal and keeps no session. "The caller handed it to
-     * us" would therefore be false for that one, and the true reason is the one
-     * stated here.
+     * Deliberately not closed here: the vector database and the embedding, which the caller
+     * owns (or, for a default `OpenAIEmbedding`, hold no session).
      */
     async close(): Promise<void> {
-        this.closed = true;
-        const lspClient = this.symbolRefsLspClient;
-        this.symbolRefsLspClient = null;
-        if (!lspClient) return;
-        await lspClient.close();
+        // nothing to release
     }
 
     /**
      * Get embedding instance
      */
     getEmbedding(): Embedding {
-        return this.embedding;
-    }
-
-    /**
-     * prose-embedding-swap: single resolution point for "which dense embedder
-     * serves this pool". Code/symbol pools always use `this.embedding`
-     * (the code dense model). The prose pool uses `this.proseEmbedding` when
-     * one is wired AND split mode is active; otherwise it falls back to
-     * `this.embedding` so the shared-embedder default path is byte-identical.
-     */
-    private hasDistinctProseEmbedding(): boolean {
-        return this.proseEmbedding !== undefined;
-    }
-
-    private embeddingForPool(pool: 'code' | 'prose'): Embedding {
-        if (pool === 'prose' && this.proseEmbedding) return this.proseEmbedding;
         return this.embedding;
     }
 
@@ -679,8 +488,7 @@ export class Context {
     }
 
     private async noteSearchedHeaderModes(codebasePath: string): Promise<void> {
-        const addr = this.getCollectionAddress(codebasePath);
-        for (const name of new Set([addr.code, addr.prose])) {
+        for (const name of this.collectionsOf(codebasePath)) {
             if (this.searchedHeaderModes.has(name)) continue;
             try {
                 this.searchedHeaderModes.set(name, headerModeFromDescription(await this.vectorDatabase.getCollectionDescription(name)));
@@ -688,25 +496,6 @@ export class Context {
                 console.warn(`[Context] ⚠️ could not read the header mode of ${name}: ${error}`);
             }
         }
-    }
-
-    /**
-     * prose-embedding-swap: optional indexing-scope filter (env REINDEX_POOLS).
-     * When set to `prose` or `code` (split mode only), indexCodebase touches
-     * ONLY that pool's collection — the other collection is never created,
-     * dropped, embedded, or upserted. This enables a prose-only re-index that
-     * provably leaves the code pool untouched. Unset/empty (default) → both
-     * pools, byte-identical to pre-change behavior.
-     */
-    private reindexPoolFilter(): Set<'prose' | 'code'> | null {
-        const raw = (envManager.get('REINDEX_POOLS') || '').trim().toLowerCase();
-        if (!raw) return null;
-        const parts = raw.split(/[,\s]+/).filter(Boolean);
-        const allowed = new Set<'prose' | 'code'>();
-        for (const p of parts) {
-            if (p === 'prose' || p === 'code') allowed.add(p);
-        }
-        return allowed.size > 0 ? allowed : null;
     }
 
     /**
@@ -807,20 +596,6 @@ export class Context {
     }
 
     /**
-     * code-collection-split: SPLIT_COLLECTIONS gate. When `true` the index
-     * is physically split into two typed Milvus collections:
-     *   - `hybrid_v6_prose_<hash>` for content_type IN ('doc', 'code_example')
-     *   - `hybrid_v6_code_<hash>`  for content_type IN ('code', 'docstring')
-     * Default `false` → legacy single-collection path (byte-identical to
-     * pre-change behavior), preserving warm rollback.
-     */
-    private getSplitCollections(): boolean {
-        const env = envManager.get('SPLIT_COLLECTIONS');
-        if (env === undefined || env === null) return false;
-        return env.toLowerCase() === 'true';
-    }
-
-    /**
      * rag-query-static-rewrite: per-feature env flags for the deterministic
      * query rewriters. All default to `false` until the per-feature bake-off
      * gates pass. Flags read lazily per call so .mcp.json edits propagate on
@@ -890,16 +665,20 @@ export class Context {
     }
 
     /**
-     * rag-query-static-rewrite (task 3.3): run the full multi-query hybrid
-     * pipeline for a single subject string. Used once per call in the
-     * non-split path and twice in the comparison-split path. Returns the
-     * pre-graph merged result + the underlying pools so the caller can
-     * apply graph-expansion / guarantee-slots as it sees fit.
+     * rag-query-static-rewrite (task 3.3): run the hybrid pipeline for a single
+     * subject string. Used once per call in the non-split path and twice in the
+     * comparison-split path. Returns the pre-graph merged result and the pool so
+     * the caller can apply the prose-graph expansion.
+     *
+     * remove-code-from-the-index: the index is one prose collection, so the doc
+     * pool (dense, BM25 and learned sparse, fused inside the store) is the only
+     * pool. Its weight in the outer RRF still comes from the subject's intent, so
+     * its balance against the prose-graph pool is the one it had beside the code
+     * pool.
      */
     private async runSubjectHybridPipeline(
         subject: string,
         sparseExtra: string[],
-        codebasePath: string,
         collectionName: string,
         filterExpr: string | undefined,
         perPoolK: number,
@@ -908,256 +687,48 @@ export class Context {
     ): Promise<{
         mergedPreGraph: HybridSearchResult[];
         mergePools: { results: HybridSearchResult[]; weight: number; name?: string }[];
-        codePool: HybridSearchResult[];
         docPool: HybridSearchResult[];
-        symbolPool: HybridSearchResult[];
-        symbolRefsPool: HybridSearchResult[];
     }> {
         console.log(`[Context] 🔍 Generating embeddings for subject: "${subject}"`);
         const queryEmbedding: EmbeddingVector = await this.embedding.embed(subject);
         console.log(`[Context] ✅ Generated embedding vector with dimension: ${queryEmbedding.vector.length}`);
 
-        const intent = classifyQuery(subject);
-        const weights = weightsForIntent(intent);
-        console.log(`[Context] 🔍 Subject intent: codeSignal=${intent.codeSignal} docSignal=${intent.docSignal} → weights code=${weights.code} doc=${weights.doc}`);
-
-        // code-collection-split: address resolution. In split mode each pool
-        // queries a different physically-typed collection — content_type
-        // filter becomes unnecessary on those pools (the collection IS the
-        // filter). In legacy mode addr.prose === addr.code === collectionName
-        // and the content_type filter still does its job.
-        const addr = this.getCollectionAddress(codebasePath);
-        const combinedFilter = (extra: string | undefined): string => {
-            if (!extra || extra.trim().length === 0) return '';
-            return `(${extra})`;
-        };
-        const userFilter = filterExpr && filterExpr.trim().length > 0 ? filterExpr : undefined;
-        const codeExpr = addr.isSplit
-            ? (userFilter ? combinedFilter(userFilter) : '')
-            : (userFilter
-                ? `${combinedFilter(userFilter)} and ${CODE_DOMAIN_FILTER}`
-                : CODE_DOMAIN_FILTER);
-        const docExpr = addr.isSplit
-            ? (userFilter ? combinedFilter(userFilter) : '')
-            : (userFilter
-                ? `${combinedFilter(userFilter)} and ${DOC_DOMAIN_FILTER}`
-                : DOC_DOMAIN_FILTER);
-        const codeCollection = addr.isSplit ? addr.code : collectionName;
-        const docCollection = addr.isSplit ? addr.prose : collectionName;
-
-        // prose-embedding-swap: when the prose pool has a distinct dense model
-        // (split mode only), embed the query a second time through it. The
-        // prose embedder shares the learned-sparse sidecar, so its
-        // EmbeddingVector carries the prose dense vector + the shared
-        // learned-sparse lexical weights — exactly what the prose pool needs
-        // (dense per-pool, sparse shared). Default path: docQueryEmbedding ===
-        // queryEmbedding (no extra call, byte-identical).
-        let docQueryEmbedding: EmbeddingVector = queryEmbedding;
-        if (addr.isSplit && this.hasDistinctProseEmbedding()) {
-            docQueryEmbedding = await this.embeddingForPool('prose').embed(subject);
-            console.log(`[Context] 🧬 Prose-pool query embedding dim: ${docQueryEmbedding.vector.length}`);
-        }
-        // Symbol-routing pool stays code-side: its filter targets
-        // code/docstring chunks by symbol_name. In split mode that lives
-        // entirely in the code-collection.
-        const symbolCollection = addr.isSplit ? addr.code : collectionName;
-
+        const weights = weightsForIntent(classifyQuery(subject));
+        // The caller's scope holds for the pool; the collection itself is the content filter.
+        const userFilter = filterExpr && filterExpr.trim().length > 0 ? `(${filterExpr})` : undefined;
         const innerRerank = this.buildInnerRerankStrategy(
             this.queriesLearnedSparse(queryEmbedding),
             channelWeights,
         );
 
-        const symbolPoolLimit = 10;
-        const symbolFilterExpr = await this.buildSymbolPoolFilter(subject, intent, codebasePath);
-        const symbolPoolPromise: Promise<HybridSearchResult[]> = symbolFilterExpr
-            ? this.vectorDatabase.hybridSearch(
-                symbolCollection,
-                this.buildHybridRequests(queryEmbedding, subject, sparseExtra, symbolPoolLimit),
-                {
-                    rerank: innerRerank,
-                    limit: symbolPoolLimit,
-                    // The caller's scope holds for every pool, not only code and doc.
-                    filterExpr: userFilter ? `(${symbolFilterExpr}) and ${combinedFilter(userFilter)}` : symbolFilterExpr,
-                }
-            ).catch((err) => {
-                console.warn(`[Context] ⚠️ symbol-routing pool failed: ${err}`);
-                return [] as HybridSearchResult[];
-            })
-            : Promise.resolve([] as HybridSearchResult[]);
+        const docPool = await this.vectorDatabase.hybridSearch(
+            collectionName,
+            // deepen-the-prose-pool-channels: each channel is read to the doc
+            // pool's channel depth; the pool still keeps `perPoolK` rows.
+            this.buildHybridRequests(queryEmbedding, subject, sparseExtra, this.getDocPoolChannelK(perPoolK)),
+            { rerank: innerRerank, limit: perPoolK, filterExpr: userFilter },
+        ).catch((err) => {
+            console.warn(`[Context] ⚠️ doc-domain hybrid search failed: ${err}`);
+            return [] as HybridSearchResult[];
+        });
 
-        // rag-symbol-refs-lsp-pool: 4th retrieval channel via Serena LSP.
-        // Gated independently of symbol-routing — this pool finds references
-        // and implementations rather than co-located metadata matches.
-        // Pool reads chunks by symbol_name + filter `content_type in
-        // ['code','docstring']` → code-collection in split mode.
-        const symbolRefsPoolPromise = this.runSymbolRefsPoolForSubject(subject, intent, codebasePath, symbolCollection, userFilter);
-
-        const [codePool, docPool, symbolPool, symbolRefsPool] = await Promise.all([
-            this.vectorDatabase.hybridSearch(
-                codeCollection,
-                this.buildHybridRequests(queryEmbedding, subject, sparseExtra, perPoolK),
-                { rerank: innerRerank, limit: perPoolK, filterExpr: codeExpr || undefined },
-            ).catch((err) => {
-                console.warn(`[Context] ⚠️ code-domain hybrid search failed: ${err}`);
-                return [] as HybridSearchResult[];
-            }),
-            this.vectorDatabase.hybridSearch(
-                docCollection,
-                // deepen-the-prose-pool-channels: each channel is read to the doc
-                // pool's channel depth; the pool still keeps `perPoolK` rows.
-                this.buildHybridRequests(docQueryEmbedding, subject, sparseExtra, this.getDocPoolChannelK(perPoolK)),
-                { rerank: innerRerank, limit: perPoolK, filterExpr: docExpr || undefined },
-            ).catch((err) => {
-                console.warn(`[Context] ⚠️ doc-domain hybrid search failed: ${err}`);
-                return [] as HybridSearchResult[];
-            }),
-            symbolPoolPromise,
-            symbolRefsPoolPromise,
-        ]);
-
-        console.log(`[Context] 🔍 Pool sizes for "${subject}": code=${codePool.length} doc=${docPool.length} symbol=${symbolPool.length} symbolRefs=${symbolRefsPool.length}`);
+        console.log(`[Context] 🔍 Pool size for "${subject}": doc=${docPool.length}`);
         if (this.candidateDomainPools) {
-            for (const [name, pool] of [['code', codePool], ['doc', docPool]] as const) {
-                (this.candidateDomainPools[name] ??= []).push(...pool.map((r, i) => ({
-                    subject,
-                    chunk_id: r.document.id ?? null,
-                    relativePath: r.document.relativePath,
-                    startLine: r.document.startLine,
-                    endLine: r.document.endLine,
-                    rank: i + 1,
-                })));
-            }
+            (this.candidateDomainPools.doc ??= []).push(...docPool.map((r, i) => ({
+                subject,
+                chunk_id: r.document.id ?? null,
+                relativePath: r.document.relativePath,
+                startLine: r.document.startLine,
+                endLine: r.document.endLine,
+                rank: i + 1,
+            })));
         }
 
-        const SYMBOL_POOL_WEIGHT = 2.0;
         const mergePools: { results: HybridSearchResult[]; weight: number; name?: string }[] = [
-            { results: codePool, weight: weights.code, name: 'code' },
             { results: docPool, weight: weights.doc, name: 'doc' },
         ];
-        if (symbolPool.length > 0) {
-            mergePools.push({ results: symbolPool, weight: SYMBOL_POOL_WEIGHT, name: 'symbolRouting' });
-        }
-        // Pool participates in the merge even when weight is 0, so callers
-        // can A/B "compute but ignore" via SYMBOL_REFS_POOL_WEIGHT=0.
-        if (symbolRefsPool.length > 0 && this.getSymbolRefsPool()) {
-            mergePools.push({ results: symbolRefsPool, weight: this.getSymbolRefsPoolWeight(), name: 'symbolRefs' });
-        }
         const mergedPreGraph = this.weightedRrfMerge(mergePools, mergeLimit, this.getRrfK());
-        return { mergedPreGraph, mergePools, codePool, docPool, symbolPool, symbolRefsPool };
-    }
-
-    /**
-     * rag-symbol-refs-lsp-pool: build the 4th pool by walking LSP
-     * declaration → references + implementations from the Serena daemon.
-     * Returns [] when any activation gate fails (env off, no parse, vocab
-     * miss, daemon unreachable, engine released). Never throws — pool degrades
-     * to a no-op so the other 3 pools continue to serve; the caller's
-     * `Promise.all` gives this promise no `.catch()` of its own, so anything
-     * that escapes here fails the whole hybrid search.
-     */
-    private async runSymbolRefsPoolForSubject(
-        subject: string,
-        intent: { codeSignal: boolean; docSignal: boolean },
-        codebasePath: string,
-        collectionName: string,
-        scopeFilter?: string,
-    ): Promise<HybridSearchResult[]> {
-        if (!this.getSymbolRefsPool()) return [];
-        if (!intent.codeSignal) return [];
-        if (!this.symbolRefsStartupBannerLogged) {
-            const hops = this.getSymbolRefsMaxHops();
-            if (hops >= 2) {
-                console.log(`[Context] symbol-refs pool: maxHops=${hops} (hop2 seeds=${this.getSymbolRefsMaxHop1Seeds()}, refs=${this.getSymbolRefsMaxHop2Refs()})`);
-            } else {
-                console.log(`[Context] symbol-refs pool: single-hop only`);
-            }
-            this.symbolRefsStartupBannerLogged = true;
-        }
-        const qualified = parseQualifiedName(subject);
-        let parsed: SymbolRefsParsed | null = qualified;
-        let vocab: ReadonlySet<string> | null = null;
-        try {
-            vocab = await this.loadSymbolVocabulary(codebasePath);
-        } catch (err) {
-            console.warn(`[Context] ⚠️ symbol-refs vocab load failed: ${err}`);
-            return [];
-        }
-        if (qualified) {
-            // Same vocab gate as the symbol-routing pool — at minimum the
-            // class component must be a known project symbol.
-            if (vocab && !vocab.has(qualified.className)) return [];
-        } else {
-            const single = parseSingleSymbol(subject, vocab);
-            if (!single) return [];
-            parsed = single;
-        }
-        if (!parsed) return [];
-        try {
-            // local-rag #85: INSIDE the try. The creator refuses on a released
-            // engine, and this pool's contract — stated in the docblock above and
-            // relied on by `Promise.all` in the caller, which gives this promise
-            // no `.catch()` of its own the way it does its three siblings — is
-            // that it degrades to a no-op rather than failing the query. A latch
-            // that failed the whole hybrid search would trade a leaked transport
-            // for a lost answer.
-            // pool-waits-for-the-language-server-within-a-budget: the language
-            // server answers one call at a time for every session this process
-            // serves; past SYMBOL_REFS_LSP_MAX_INFLIGHT pools waiting on it, a
-            // new pool resolves from the index alone instead of queueing.
-            const lspWanted = this.getSymbolRefsLspEnabled();
-            const maxInFlight = this.getSymbolRefsLspMaxInFlight();
-            const lspBusy = lspWanted && maxInFlight > 0 && this.symbolRefsLspInFlight >= maxInFlight;
-            const lspClient = lspWanted && !lspBusy ? this.getOrCreateSymbolRefsLspClient() : null;
-            // The slot is held until the language-server calls SETTLE, not until the pool
-            // returns: a pool past its budget returns while its calls still sit in the
-            // server's queue, and releasing then would let the queue grow past the cap.
-            let lspCalls: Promise<unknown> | null = null;
-            if (lspClient) this.symbolRefsLspInFlight += 1;
-            try {
-            return await runSymbolRefsPool({
-                query: subject,
-                parsed,
-                lspClient,
-                lspBudgetMs: this.getSymbolRefsLspBudgetMs(),
-                onLspCalls: (calls) => { lspCalls = calls; },
-                ...(lspBusy ? { lspSkipped: `busy, ${this.symbolRefsLspInFlight} in flight` } : {}),
-                vectorDatabase: this.vectorDatabase,
-                collection: collectionName,
-                scopeFilter,
-                codebasePath,
-                maxRefs: this.getSymbolRefsMaxReferences(),
-                maxImpls: this.getSymbolRefsMaxImplementations(),
-                rrfK: this.getRrfK(),
-                maxHops: this.getSymbolRefsMaxHops(),
-                maxHop1Seeds: this.getSymbolRefsMaxHop1Seeds(),
-                maxHop2Refs: this.getSymbolRefsMaxHop2Refs(),
-                symbolFrequency: this.getSymbolFrequencyGate(codebasePath),
-                onDiagnostics: (d) => {
-                    this.symbolRefsFrequencyRecord.activations += 1;
-                    this.symbolRefsFrequencyRecord.source = d.source;
-                    this.symbolRefsFrequencyRecord.bound_documents = d.bound_documents;
-                    this.symbolRefsFrequencyRecord.policy_quantile = d.policy_quantile;
-                    // Bounded: this record lives for the process, and a
-                    // long-lived MCP server would otherwise grow it without
-                    // limit. The count is what a run is read by; the list is a
-                    // sample, and says so when it is one.
-                    for (const skip of d.skipped) {
-                        this.symbolRefsFrequencyRecord.skipped_total += 1;
-                        if (this.symbolRefsFrequencyRecord.skipped.length < Context.SYMBOL_REFS_SKIP_SAMPLE_CAP) this.symbolRefsFrequencyRecord.skipped.push(skip);
-                    }
-                },
-            });
-            } finally {
-                if (lspClient) {
-                    const release = () => { this.symbolRefsLspInFlight -= 1; };
-                    if (lspCalls) (lspCalls as Promise<unknown>).then(release, release);
-                    else release();
-                }
-            }
-        } catch (err) {
-            console.warn(`[Context] ⚠️ symbol-refs pool failed: ${err}`);
-            return [];
-        }
+        return { mergedPreGraph, mergePools, docPool };
     }
 
     /**
@@ -1343,33 +914,6 @@ export class Context {
         return this.getPositiveIntFromEnv('MILVUS_RRF_K', DEFAULT_MILVUS_RRF_K);
     }
 
-    /**
-     * rag-graph-layer Phase 3.4: env-gated graph-expansion level.
-     *   `0` (default): pipeline runs identically to the pre-graph baseline.
-     *   `1`: 1-hop expansion through `.symbols-graph.json`.
-     *   `2`: reserved for the deferred 2-hop sub-change (D7).
-     */
-    private getGraphExpand(): number {
-        const raw = envManager.get('GRAPH_EXPAND');
-        if (!raw) return 0;
-        const n = Number(raw);
-        if (!Number.isFinite(n) || n < 0) {
-            console.warn(`[Context] ⚠️ Ignoring invalid GRAPH_EXPAND=${raw}; expected non-negative integer, falling back to 0`);
-            return 0;
-        }
-        // Only 0/1 are wired; >=2 maps to "no-op until 2-hop sub-change ships".
-        if (n >= 2) return 1;
-        return Math.floor(n);
-    }
-
-    private getGraphPoolWeight(): number {
-        return this.getNonNegativeFloatFromEnv('GRAPH_POOL_WEIGHT', DEFAULT_GRAPH_POOL_WEIGHT);
-    }
-
-    private getGraphSeedK(): number {
-        return this.getPositiveIntFromEnv('GRAPH_SEED_K', DEFAULT_GRAPH_SEED_K);
-    }
-
     // ---- prose-graph-deterministic §4.3: env getters --------------------
 
     /**
@@ -1388,301 +932,6 @@ export class Context {
 
     private getProseGraphSeedK(): number {
         return this.getPositiveIntFromEnv('PROSE_GRAPH_SEED_K', DEFAULT_PROSE_GRAPH_SEED_K);
-    }
-
-    // ---- rag-symbol-refs-lsp-pool: env getters --------------------------
-
-    private getSymbolRefsPool(): boolean {
-        return (envManager.get('SYMBOL_REFS_POOL') || 'false').toLowerCase() === 'true';
-    }
-
-    private getSymbolRefsPoolWeight(): number {
-        const raw = this.getNonNegativeFloatFromEnv('SYMBOL_REFS_POOL_WEIGHT', 1.0);
-        return Math.min(raw, 3.0);
-    }
-
-    /**
-     * reserve-slots-for-reference-chunks: how many of the final top-K slots the
-     * references pool may take ahead of the reranker. 0 (default) is identical
-     * to the behaviour before this knob existed. Bounded like the bridge's own
-     * slots, so a typo cannot hand the whole page to one pool.
-     */
-    private getSymbolRefsBypassSlots(): number {
-        const raw = (envManager.get('SYMBOL_REFS_BYPASS_SLOTS') || '0').trim();
-        const n = parseInt(raw, 10);
-        if (!Number.isFinite(n) || n < 0) return 0;
-        return Math.min(n, 10);
-    }
-
-    /**
-     * reserve-slots-for-reference-chunks: whether the references pool may ALSO
-     * consult the language server. Default `true` - serving is unchanged until
-     * a measurement says otherwise. At `false` the pool resolves references
-     * from the index alone and is a pure function of it, which is what an
-     * arm of a paired run needs: the same query against the same index
-     * returned `lsp(refs=0)` in one run and `lsp(refs=1)` in the next, and
-     * that one contribution reshuffled a top-10.
-     */
-    private getSymbolRefsLspEnabled(): boolean {
-        const raw = (envManager.get('SYMBOL_REFS_LSP') || '').trim().toLowerCase();
-        if (raw === '') return true;
-        return raw !== 'false' && raw !== '0' && raw !== 'off';
-    }
-
-    private getSymbolRefsLspBaseUrl(): string | undefined {
-        const raw = (envManager.get('SYMBOL_REFS_LSP_BASE_URL') || '').trim();
-        return raw.length > 0 ? raw : undefined;
-    }
-
-    private getSymbolRefsLspTimeoutMs(): number {
-        return this.getPositiveIntFromEnv('SYMBOL_REFS_LSP_TIMEOUT_MS', 1500);
-    }
-
-    // pool-waits-for-the-language-server-within-a-budget: both default to 0 = no
-    // bound, the behaviour before. A non-integer or negative value is no bound.
-    private getNonNegativeIntEnv(name: string): number {
-        const raw = (envManager.get(name) || '').trim();
-        const n = Number(raw);
-        return raw !== '' && Number.isInteger(n) && n > 0 ? n : 0;
-    }
-
-    private getSymbolRefsLspBudgetMs(): number {
-        return this.getNonNegativeIntEnv('SYMBOL_REFS_LSP_BUDGET_MS');
-    }
-
-    private getSymbolRefsLspMaxInFlight(): number {
-        return this.getNonNegativeIntEnv('SYMBOL_REFS_LSP_MAX_INFLIGHT');
-    }
-
-    /** Pools of this process currently holding language-server calls. */
-    private symbolRefsLspInFlight = 0;
-
-    private getSymbolRefsMaxReferences(): number {
-        return this.getPositiveIntFromEnv('SYMBOL_REFS_MAX_REFERENCES', 20);
-    }
-
-    private getSymbolRefsMaxImplementations(): number {
-        return this.getPositiveIntFromEnv('SYMBOL_REFS_MAX_IMPLEMENTATIONS', 10);
-    }
-
-    // ---- rag-symbol-refs-multi-hop: env getters -------------------------
-
-    /**
-     * local-rag #64, shipped by ship-the-reference-expansion-bound: the policy
-     * position in the corpus's own document-frequency distribution above which
-     * the pool stops expanding references. A POSITION, not a count: the
-     * threshold in documents is a property of the corpus the build ran over
-     * and is derived per corpus. Unset or empty means the SHIPPED DEFAULT —
-     * the bound is on, at the position priced in
-     * `infra/cross-corpus-runs/symbol-frequency-bound-2026-09-08/` (the skip
-     * changed no emitted context on either slice while cutting Σ wall 16.3 %
-     * and Serena calls 31 %). An invalid value warns and takes the default
-     * too: garbage must not fail open to unbounded expansion. Explicitly `0`
-     * is the pre-#64 behaviour, by decision. Stamped through the
-     * `SYMBOL_REFS_` prefix because it changes what the pool emits.
-     */
-    private getSymbolRefsMaxSymbolFrequencyQuantile(): number {
-        const raw = (envManager.get('SYMBOL_REFS_MAX_SYMBOL_FREQUENCY_QUANTILE') || '').trim();
-        if (raw.length === 0) return Context.DEFAULT_SYMBOL_REFS_MAX_SYMBOL_FREQUENCY_QUANTILE;
-        const q = Number(raw);
-        if (!Number.isFinite(q) || q < 0 || q > 1) {
-            console.warn(`[Context] ⚠️ Ignoring invalid SYMBOL_REFS_MAX_SYMBOL_FREQUENCY_QUANTILE=${raw}; expected a quantile in [0, 1], falling back to the shipped default ${Context.DEFAULT_SYMBOL_REFS_MAX_SYMBOL_FREQUENCY_QUANTILE}`);
-            return Context.DEFAULT_SYMBOL_REFS_MAX_SYMBOL_FREQUENCY_QUANTILE;
-        }
-        return q;
-    }
-
-    /**
-     * local-rag #64: the frequency gate for one codebase, cached. The table is
-     * the artifact `infra/lib/symbol-frequency.js` writes beside the symbol
-     * vocabulary; a corpus without one yields a gate whose source is `absent`,
-     * whose bound is null and whose every frequency is unknown.
-     */
-    private getSymbolFrequencyGate(codebasePath: string): SymbolFrequencyGate {
-        const cached = this.symbolFrequencyCache.get(codebasePath);
-        if (cached) return cached;
-        const quantile = this.getSymbolRefsMaxSymbolFrequencyQuantile();
-        const gate = createSymbolFrequencyGate(loadSymbolFrequencyTable(codebasePath), quantile);
-        this.symbolFrequencyCache.set(codebasePath, gate);
-        if (gate.source === 'absent') {
-            console.log('[Context] 🔢 symbol frequency: no derived table beside the corpus — reference expansion is unbounded (pre-#64 behaviour)');
-        } else {
-            console.log(`[Context] 🔢 symbol frequency: ${gate.identifiers} identifiers over ${gate.documents} documents${gate.boundDocuments === null ? ', no bound configured' : `, bound ${gate.boundDocuments} documents (quantile ${gate.boundQuantile})`}`);
-        }
-        return gate;
-    }
-
-    /**
-     * find-references-as-a-tool: "what mentions / extends / implements X",
-     * answered from the index's scalar fields with no ranking in the path.
-     *
-     * Code-side collection, like the symbol-refs pool: the edges live on
-     * code/docstring rows. The frequency gate is the pool's own — a subject the
-     * corpus uses everywhere gets the bound as its answer rather than an
-     * arbitrary slice.
-     *
-     * Read-only and additive: `searchCode` and every pool behave identically
-     * whether this is ever called.
-     */
-    public async findReferences(
-        codebasePath: string,
-        args: { symbol: string; relations?: ReferenceRelation[]; scopeFilter?: string; limit?: number },
-    ): Promise<FindReferencesAnswer> {
-        return findReferences({
-            vectorDatabase: this.vectorDatabase,
-            collection: this.getCollectionName(codebasePath),
-            frequency: this.getSymbolFrequencyGate(codebasePath),
-            ...args,
-        });
-    }
-
-    /**
-     * local-rag #64: what the symbol-refs pool's frequency gate did over this
-     * process — how many activations consulted it, which source they read, the
-     * bound in documents they applied, and every subject whose reference
-     * expansion was skipped. Written into the arm artifacts so the skip is
-     * recorded rather than being observable only as an absence of rows.
-     */
-    getSymbolRefsFrequencyRecord(): {
-        activations: number;
-        source: string | null;
-        bound_documents: number | null;
-        policy_quantile: number | null;
-        skipped: { symbol: string; document_frequency: number; hop: number }[];
-        skipped_total: number;
-        skipped_sampled: boolean;
-    } {
-        return {
-            ...this.symbolRefsFrequencyRecord,
-            skipped: this.symbolRefsFrequencyRecord.skipped.slice(),
-            skipped_sampled: this.symbolRefsFrequencyRecord.skipped_total > this.symbolRefsFrequencyRecord.skipped.length,
-        };
-    }
-
-    private getSymbolRefsMaxHops(): number {
-        const raw = envManager.get('SYMBOL_REFS_MAX_HOPS');
-        if (!raw) return 1;
-        const n = Number(raw);
-        if (!Number.isInteger(n) || n < 1) {
-            console.warn(`[Context] ⚠️ Ignoring invalid SYMBOL_REFS_MAX_HOPS=${raw}; expected integer >= 1, falling back to 1`);
-            return 1;
-        }
-        if (n > 2) {
-            console.warn(`[Context] ⚠️ SYMBOL_REFS_MAX_HOPS=${n} clamped to 2 (3+ hops not implemented)`);
-            return 2;
-        }
-        return n;
-    }
-
-    private getSymbolRefsMaxHop1Seeds(): number {
-        const n = this.getPositiveIntFromEnv('SYMBOL_REFS_MAX_HOP1_SEEDS', 3);
-        return Math.min(Math.max(n, 1), 10);
-    }
-
-    private getSymbolRefsMaxHop2Refs(): number {
-        const n = this.getPositiveIntFromEnv('SYMBOL_REFS_MAX_HOP2_REFS', 3);
-        return Math.min(Math.max(n, 1), 10);
-    }
-
-    // ---- rag-graph-comparison-bridge: env getters -----------------------
-
-    private getComparisonBridgeEnabled(): boolean {
-        const raw = (envManager.get('COMPARISON_BRIDGE_ENABLED') || '0').trim();
-        return raw === '1' || raw.toLowerCase() === 'true';
-    }
-
-    private getComparisonBridgePoolWeight(): number {
-        return this.getNonNegativeFloatFromEnv('COMPARISON_BRIDGE_POOL_WEIGHT', 0.6);
-    }
-
-    private getComparisonBridgeMaxPartners(): number {
-        const n = this.getPositiveIntFromEnv('COMPARISON_BRIDGE_MAX_PARTNERS', 8);
-        return Math.min(n, 50);
-    }
-
-    private getComparisonBridgeMaxPackageFanout(): number {
-        // Default 30 matches the file-level bucket cap, so every bucket
-        // passes the fanout filter by default and the cap-30 already keeps
-        // the data bounded. Lower values intentionally disable bridging on
-        // larger packages (useful for noisy meta-packages).
-        const n = this.getPositiveIntFromEnv('COMPARISON_BRIDGE_MAX_PACKAGE_FANOUT', 30);
-        return Math.min(n, 100);
-    }
-
-    private getComparisonBridgeDebug(): boolean {
-        const raw = (envManager.get('DEBUG_COMPARISON_BRIDGE') || '0').trim();
-        return raw === '1' || raw.toLowerCase() === 'true';
-    }
-
-    // ---- rag-comparison-bridge-reranker-bypass: env getter -------------
-
-    private getComparisonBridgeBypassSlots(): number {
-        const raw = (envManager.get('COMPARISON_BRIDGE_RERANKER_BYPASS_SLOTS') || '0').trim();
-        const n = parseInt(raw, 10);
-        if (!Number.isFinite(n) || n < 0) return 0;
-        return Math.min(n, 10);
-    }
-
-    /**
-     * Lazy-init the SerenaLspClient on first activation. Reused across
-     * subsequent queries; the client itself caches the service URL for 30s
-     * and the MCP connection for the process lifetime. The Serena service is
-     * bound to one corpus, so the codebase path is not part of its address.
-     */
-    private getOrCreateSymbolRefsLspClient(): SerenaLspClient {
-        // local-rag #85: a released Context creates nothing. A late retry that
-        // reached here would open a transport this Context no longer holds a
-        // reference to, so it fails loudly instead — the embedder that closed
-        // beside its work learns that it did, rather than losing the process to a
-        // socket it cannot find.
-        if (this.closed) {
-            throw new Error('Context has been closed: its symbol-refs client cannot be re-created. Close the engine after its last query, not beside one.');
-        }
-        if (!this.symbolRefsLspClient) {
-            this.symbolRefsLspClient = new SerenaLspClient({
-                baseUrlOverride: this.getSymbolRefsLspBaseUrl(),
-                timeoutMs: this.getSymbolRefsLspTimeoutMs(),
-            });
-        }
-        return this.symbolRefsLspClient;
-    }
-
-    /**
-     * audit-evidence-matching-and-bridge-reachability (2.1): which symbol graph this
-     * process reads. `SYMBOL_GRAPH_FILE` names one explicitly, so a graph built beside
-     * the served index can be measured without swapping the file the index serves from.
-     * Unset — the normal case — resolves to the codebase's own `.symbols-graph.json`,
-     * unchanged. This overrides ONLY the loader's path: nothing writes here.
-     */
-    public getSymbolGraphPath(codebasePath: string): string {
-        const override = (envManager.get('SYMBOL_GRAPH_FILE') || '').trim();
-        return override ? path.resolve(override) : path.join(codebasePath, '.symbols-graph.json');
-    }
-
-    /**
-     * rag-graph-layer Phase 3.4: lazy cached load of the per-codebase
-     * `.symbols-graph.json`. Returns null sentinel on missing/parse-error;
-     * subsequent calls hit the cache without re-reading the disk.
-     *
-     * Keyed by the RESOLVED side path, not by the codebase: two codebases pointed at
-     * one override share the parse, and a test that moves the override does not read a
-     * cache entry belonging to the other file.
-     */
-    private loadGraphIndex(codebasePath: string): GraphIndex | null {
-        const sidePath = this.getSymbolGraphPath(codebasePath);
-        if (this.graphIndexCache.has(sidePath)) {
-            return this.graphIndexCache.get(sidePath) ?? null;
-        }
-        if (!fs.existsSync(sidePath)) {
-            this.graphIndexCache.set(sidePath, null);
-            return null;
-        }
-        const idx = GraphIndex.load(sidePath);
-        this.graphIndexCache.set(sidePath, idx);
-        if (idx) {
-            console.log(`[Context] 🕸️  Loaded graph index (${idx.symbolCount} symbols, version ${idx.version}) from ${sidePath}`);
-        }
-        return idx;
     }
 
     /**
@@ -1706,8 +955,7 @@ export class Context {
     }
 
     private loadProseGraphIndex(codebasePath: string): ProseGraphIndex | null {
-        // Keyed by the RESOLVED side path (as the symbol graph is): two codebases that
-        // resolve to one file share the parse.
+        // Keyed by the RESOLVED side path: two codebases that resolve to one file share the parse.
         const sidePath = this.getProseGraphPath(codebasePath);
         if (this.proseGraphIndexCache.has(sidePath)) {
             return this.proseGraphIndexCache.get(sidePath) ?? null;
@@ -1730,42 +978,6 @@ export class Context {
             bannerOnce('[Context] 🪢 prose-graph index not loaded: malformed or version-mismatch; PROSE_GRAPH_EXPAND ignored', true);
         }
         return idx;
-    }
-
-    /**
-     * rag-graph-layer Phase 3.7: log the runtime graph-expansion status
-     * once per (collection, configuration) pair. Distinguishes "explicitly
-     * disabled", "side-file missing", "v2 incompatible", and "enabled" so
-     * operators can grep the MCP startup log to confirm the mode.
-     */
-    private logGraphStartupBanner(collectionName: string, codebasePath: string): void {
-        const expand = this.getGraphExpand();
-        const collectionVersion = (envManager.get('COLLECTION_VERSION') || '').trim().toLowerCase();
-        const key = `${collectionName}:${expand}:${collectionVersion}`;
-        if (this.graphStartupBannerLogged.has(key)) return;
-        this.graphStartupBannerLogged.add(key);
-        if (expand === 0) {
-            console.log('[Context] 🕸️  graph-expansion: disabled (GRAPH_EXPAND=0)');
-            return;
-        }
-        // code-collection-split: v6 carries the same graph schema (v3-3) as
-        // v3 — reindex regenerates side-files unchanged. Accept both.
-        if (collectionVersion && collectionVersion !== 'v3' && collectionVersion !== 'v6') {
-            console.warn(
-                `[Context] ⚠️  GRAPH_EXPAND=${expand} requires COLLECTION_VERSION=v3 or v6; ` +
-                `current is "${collectionVersion}" — graph-expansion disabled`,
-            );
-            return;
-        }
-        const idx = this.loadGraphIndex(codebasePath);
-        if (!idx) {
-            console.warn(
-                '[Context] ⚠️  graph-expansion: disabled (side-file missing or malformed); ' +
-                'GRAPH_EXPAND ignored — reindex with v3 to populate `.symbols-graph.json`',
-            );
-            return;
-        }
-        console.log(`[Context] 🕸️  graph-expansion: enabled, ${idx.symbolCount} symbols loaded (hop=${expand})`);
     }
 
     private getNonNegativeFloatFromEnv(name: string, fallback: number): number {
@@ -1896,67 +1108,24 @@ export class Context {
     }
 
     /**
-     * Generate collection name based on codebase path and hybrid mode.
+     * The collection a codebase's index lives in.
      *
-     * In SPLIT_COLLECTIONS=false mode (legacy) → returns the single
-     * `hybrid_v3_code_chunks_<hash>`-style name used by all callers.
-     *
-     * In SPLIT_COLLECTIONS=true mode (v6+) → returns the **code-side**
-     * collection name (`hybrid_v6_code_<hash>`). Callers that need
-     * collection-aware routing MUST use `getCollectionAddress` to also
-     * obtain the prose-side collection name.
-     *
-     * The "legacy returns single, split returns code" convention keeps
-     * existing internal call-sites (synchronizer key, deleteFileChunks
-     * primary, log banners) byte-stable while enabling split-aware paths
-     * to use `getCollectionAddress`.
+     * remove-code-from-the-index (D1): one prose collection per version,
+     * `hybrid<seg>_prose_<hash>` — the name the split layout gave its prose side,
+     * so a version built before the change (whose manifest also lists a code
+     * collection) is served from its prose collection unchanged. The address
+     * helper that returned `{prose, code}` is gone, so a caller that still
+     * expects two labels fails loudly. Non-hybrid mode keeps the plain
+     * `prose<seg>` prefix, mirroring the old `code_chunks<seg>`.
      */
     public getCollectionName(codebasePath: string): string {
-        const addr = this.getCollectionAddress(codebasePath);
-        return addr.isSplit ? addr.code : addr.legacy;
-    }
-
-    /**
-     * Every collection a codebase's index lives in (#152). Index STATE — does
-     * this codebase have an index, how big is it, is it lost, what does
-     * clearing it remove — is a question about all of them: in split mode an
-     * all-prose corpus has no code collection at all, and asking
-     * `getCollectionName` (the code side by convention) answered "not indexed"
-     * for an index holding every row on its prose side.
-     */
-    public collectionsOf(codebasePath: string): string[] {
-        const addr = this.getCollectionAddress(codebasePath);
-        return addr.isSplit ? [addr.prose, addr.code] : [addr.legacy];
-    }
-
-    /**
-     * code-collection-split: returns the full collection-name set for the
-     * given codebase under the active SPLIT_COLLECTIONS / COLLECTION_VERSION
-     * env state.
-     *
-     *   - `isSplit=false`: prose === code === legacy (same name everywhere).
-     *   - `isSplit=true`:  prose / code are the two v6 collections.
-     *
-     * `legacy` is always the single-collection name (used by callers that
-     * have not been collection-split-ified — symbol-refs-pool, eval queries).
-     */
-    public getCollectionAddress(codebasePath: string): {
-        isSplit: boolean;
-        prose: string;
-        code: string;
-        legacy: string;
-    } {
         const isHybrid = this.getIsHybrid();
         const versionSegment = this.getCollectionVersionSegment();
         const normalizedPath = path.resolve(codebasePath);
         const pathHash = crypto.createHash('md5').update(normalizedPath).digest('hex').substring(0, 8);
+        const prefix = isHybrid === true ? `hybrid${versionSegment}_prose` : `prose${versionSegment}`;
 
-        const legacyPrefix = isHybrid === true
-            ? `hybrid${versionSegment}_code_chunks`
-            : `code_chunks${versionSegment}`;
-
-        // Resolve override suffix once; it disambiguates by `<custom>_<pathHash>`
-        // appended to the prefix.
+        // The override suffix disambiguates by `<custom>_<pathHash>` appended to the prefix.
         const configOverride = this.getValidOverrideValue(this.collectionNameOverride);
         const envOverride = this.getValidOverrideValue(envManager.get('CODE_CHUNKS_COLLECTION_NAME_OVERRIDE'));
         const overrideSource = configOverride
@@ -1964,52 +1133,20 @@ export class Context {
             : envOverride
                 ? { value: envOverride, label: 'CODE_CHUNKS_COLLECTION_NAME_OVERRIDE' }
                 : null;
-
-        const buildName = (prefix: string): string => {
-            if (overrideSource) {
-                const suffix = this.sanitizeCollectionNameSuffix(overrideSource.value, prefix, pathHash, overrideSource.label);
-                return `${prefix}_${suffix}`;
-            }
-            return `${prefix}_${pathHash}`;
-        };
-
-        const legacy = buildName(legacyPrefix);
-
-        const isSplit = this.getSplitCollections() && isHybrid === true;
-        if (!isSplit) {
-            return { isSplit: false, prose: legacy, code: legacy, legacy };
+        if (overrideSource) {
+            const suffix = this.sanitizeCollectionNameSuffix(overrideSource.value, prefix, pathHash, overrideSource.label);
+            return `${prefix}_${suffix}`;
         }
-
-        // v6 split-mode prefixes (no `_code_chunks` segment).
-        const prosePrefix = `hybrid${versionSegment}_prose`;
-        const codePrefix = `hybrid${versionSegment}_code`;
-        return {
-            isSplit: true,
-            prose: buildName(prosePrefix),
-            code: buildName(codePrefix),
-            legacy,
-        };
+        return `${prefix}_${pathHash}`;
     }
 
     /**
-     * code-collection-split: route a single chunk to its target collection
-     * by content_type. In legacy (non-split) mode every chunk lands in the
-     * same name → returns `addr.legacy`.
-     *
-     * The mapping mirrors the per-domain pool definitions:
-     *   - 'code', 'docstring'      → code-collection
-     *   - 'doc',  'code_example'   → prose-collection
-     *   - anything else            → code-collection (defensive default;
-     *     unknown content_types are extremely rare and we'd rather keep
-     *     them addressable as "code-side stuff" than lose them).
+     * Every collection a codebase's index lives in (#152): index STATE — does
+     * this codebase have an index, how big is it, what does clearing it remove —
+     * asks this list. Since remove-code-from-the-index it is one collection.
      */
-    public resolveChunkCollection(
-        contentType: string | undefined,
-        addr: { isSplit: boolean; prose: string; code: string; legacy: string },
-    ): string {
-        if (!addr.isSplit) return addr.legacy;
-        if (contentType === 'doc' || contentType === 'code_example') return addr.prose;
-        return addr.code; // 'code', 'docstring', and any unknown fall here.
+    public collectionsOf(codebasePath: string): string[] {
+        return [this.getCollectionName(codebasePath)];
     }
 
     private getValidOverrideValue(value?: string): string | undefined {
@@ -2075,28 +1212,6 @@ export class Context {
         // retaining file-based patterns from previous codebases.
         const ignorePatterns = await this.loadIgnorePatterns(codebasePath, additionalIgnorePatterns);
 
-        // Phase 3: start a fresh symbol-vocabulary collector for this run.
-        this.indexedSymbols = new Set<string>();
-
-        // rag-graph-layer Phase 2: begin a fresh side-index accumulator.
-        this.graphAccumulator = new GraphAccumulator();
-
-        // rag-graph-layer Phase 1.2: if a previous run wrote
-        // `.symbols-vocab.json`, hand it to the splitter so doc-side
-        // mentioned_symbols can be filtered at split time. On a fresh
-        // corpus the vocab is absent → no filter, mentioned_symbols are
-        // raw qualified-names; the side-index builder handles filtering
-        // through the post-indexing vocab.
-        this.assertSymbolVocabOverrideUsable(codebasePath);
-        try {
-            const priorVocab = await this.loadSymbolVocabulary(codebasePath);
-            const vocabProvider = priorVocab ? () => priorVocab : undefined;
-            (splitter as any).setMentionedVocabProvider?.(vocabProvider);
-        } catch {
-            // Vocab is best-effort; never block indexing on its absence. An unusable
-            // SYMBOL_VOCAB_FILE is not absence, and has already thrown above.
-        }
-
         if (headerMode === 'generated') {
             await this.checkChunkContextFile(codebasePath, await this.getCodeFiles(codebasePath, ignorePatterns, this.getEffectiveSupportedExtensions(additionalSupportedExtensions)), splitter);
         }
@@ -2141,31 +1256,10 @@ export class Context {
             splitter
         );
 
-        console.log(`[Context] ✅ Codebase indexing completed! Processed ${result.processedFiles} files in total, generated ${result.totalChunks} code chunks`);
+        console.log(`[Context] ✅ Codebase indexing completed! Processed ${result.processedFiles} files in total, generated ${result.totalChunks} prose chunks`);
         // #19: never let "completed" stand alone when chunks were lost.
         if (result.droppedChunks > 0) {
             console.error(`[Context] ❌ ${result.droppedChunks} chunk(s) were NOT indexed (rejected by the vector database) — the index is INCOMPLETE`);
-        }
-
-        // prose-embedding-swap: a prose-only reindex (REINDEX_POOLS=prose)
-        // must NOT overwrite the code-derived side-indexes — the symbol vocab
-        // and graph are built from code/docstring chunks which were skipped
-        // this run. Preserve the existing files so code-pool features stay on
-        // the v6 baseline artifacts.
-        const poolFilter = this.reindexPoolFilter();
-        const skipCodeSideArtifacts = poolFilter !== null && !poolFilter.has('code');
-        if (skipCodeSideArtifacts) {
-            console.log('[Context] 🎯 REINDEX_POOLS excludes code → preserving existing .symbols-vocab.json + .symbols-graph.json (not rewritten)');
-        } else {
-            // Phase 3: persist the collected symbol vocabulary so search-time
-            // candidate extraction can filter out false positives.
-            await this.persistSymbolVocabulary(codebasePath);
-
-            // rag-graph-layer Phase 2: build & persist `.symbols-graph.json`
-            // from accumulator. Best-effort: a failure logs but doesn't abort
-            // the whole indexing run (search-side gracefully degrades when the
-            // file is missing or malformed).
-            await this.persistGraphSideIndex(codebasePath);
         }
 
         progressCallback?.({
@@ -2197,12 +1291,7 @@ export class Context {
         requestSplitter?: Splitter
     ): Promise<{ added: number, removed: number, modified: number, droppedChunks: number, totalChunks: number, status: 'completed' | 'limit_reached', processedFiles: number, chunkContextHeader?: { mode: ChunkContextHeaderMode; missing_contexts: number; missing_by_file: Record<string, number>; header_truncated_embedding: number; header_truncated_index_text: number } }> {
         const collectionName = this.getCollectionName(codebasePath);
-        // code-collection-split: deletion set spans both v6 collections in
-        // split mode. The synchronizer key stays single (`collectionName`,
-        // which is the code-collection in split mode and the legacy name
-        // otherwise) so file-modification detection is path-stable.
-        const addr = this.getCollectionAddress(codebasePath);
-        const deletionTargets = addr.isSplit ? [addr.prose, addr.code] : [collectionName];
+        const deletionTargets = [collectionName];
         const synchronizer = this.synchronizers.get(collectionName);
         const splitter = requestSplitter || this.codeSplitter;
         // pilot-chunk-context-headers: before any chunk is deleted, refuse to
@@ -2324,8 +1413,7 @@ export class Context {
      * is deleted. A snapshot without a record predates it and is accepted.
      */
     async assertSnapshotBaseline(codebasePath: string): Promise<void> {
-        const addr = this.getCollectionAddress(codebasePath);
-        const targets = (addr.isSplit ? [addr.prose, addr.code] : [this.getCollectionName(codebasePath)]).sort();
+        const targets = this.collectionsOf(codebasePath).slice().sort();
         const reseed = 'node infra/with-retrieval-env.js node infra/reindex-resume.js --reseed --seed-only';
         let recorded: string[] | null;
         try {
@@ -2340,14 +1428,7 @@ export class Context {
     }
 
     /**
-     * Delete chunks for a single file across the active collection set.
-     *
-     * code-collection-split: in split mode a file's chunks may straddle
-     * both collections (an .md file emits doc → prose AND code_example
-     * → prose; an .hx file with docstrings emits code + docstring → code
-     * — same file might also have an inline doc fragment, etc.). We probe
-     * each provided target, so callers that already resolved the full
-     * split set pass both; the legacy path passes a single name.
+     * Delete chunks for a single file across the given collections.
      */
     /**
      * The rows of many files, one query per collection per 500 paths: a single-path query
@@ -2411,23 +1492,11 @@ export class Context {
         this.pendingCandidateDump = null;
         this.lastNamedFamilyDemotion = null;
 
-        // The gate is the whole address (#152): the split pools below are already
-        // address-aware and degrade per pool, so a corpus whose code collection
-        // was never created is searched on its prose side instead of answering
-        // "not indexed" for an index that holds every row.
-        const present: string[] = [];
-        for (const name of this.collectionsOf(codebasePath)) {
-            if (await this.vectorDatabase.hasCollection(name)) present.push(name);
-        }
-        if (present.length === 0) {
-            console.log(`[Context] ⚠️  No collection of ${codebasePath} exists (${this.collectionsOf(codebasePath).join(', ')}). Please index the codebase first.`);
+        const collectionName = this.getCollectionName(codebasePath);
+        if (!(await this.vectorDatabase.hasCollection(collectionName))) {
+            console.log(`[Context] ⚠️  Collection '${collectionName}' of ${codebasePath} does not exist. Please index the codebase first.`);
             return [];
         }
-        // The single-collection paths below (MULTI_QUERY=false, non-hybrid
-        // search) need ONE name: the conventional one while it is there — byte
-        // -stable for every existing index — otherwise the side that exists.
-        const preferred = this.getCollectionName(codebasePath);
-        const collectionName = present.includes(preferred) ? preferred : present[0];
         console.log(`[Context] 🔍 Using collection: ${collectionName}`);
         await this.noteSearchedHeaderModes(codebasePath);
 
@@ -2447,11 +1516,6 @@ export class Context {
             const rewriteFlags = this.getRewriteFlags();
             const rewrite = applyRewriting(query, rewriteFlags);
             this.logQueryRewrite(query, rewrite, rewriteFlags);
-
-            // Outer-level intent: used downstream for reranker-bypass decision.
-            // The helper recomputes intent per-subject for split fan-out — the
-            // outer intent reflects the original (unsplit) query.
-            const intent = classifyQuery(query);
 
             // knowledge-router: aggregate every per-query routing decision in
             // one place so it is visible in diagnostics and the eval dump.
@@ -2481,47 +1545,25 @@ export class Context {
                 : Math.max(topK * 3, 30);
 
             let mergedResults: SemanticSearchResult[];
-            // Pools surfaced from the per-subject helper(s); used by
-            // graph-expansion re-merge and guarantee-slots below.
-            let codePool: HybridSearchResult[] = [];
-            let docPool: HybridSearchResult[] = [];
-            // reserve-slots-for-reference-chunks: which chunks the references
-            // pool contributed AND at what rank inside that pool, so the
-            // reserved-slot partition can see them after every re-merge has
-            // rebuilt the semantic results — and can reserve in the pool's own
-            // order (declaration, then references, then implementations, D2).
-            // The merged-RRF order must NOT decide this: it is the quantity
-            // already measured not to protect these chunks. With two subjects
-            // the rank is taken WITHIN each subject's own pool, so both
-            // declarations tie at 0 rather than one of them landing behind the
-            // whole of the other subject's pool.
-            const symbolRefsRank = new Map<string, number>();
-            const notePoolRanks = (pool: HybridSearchResult[]): void => {
-                pool.forEach((r, i) => {
-                    const id = r.document.id;
-                    if (!id) return;
-                    const seen = symbolRefsRank.get(id);
-                    if (seen === undefined || i < seen) symbolRefsRank.set(id, i);
-                });
-            };
-            let mergePools: { results: HybridSearchResult[]; weight: number; name?: string }[] = [];
 
             if (multiQuery) {
-                console.log(`[Context] 🔍 MULTI_QUERY=true → running parallel code-domain + doc-domain hybrid searches (PER_POOL_K=${PER_POOL_K})`);
+                console.log(`[Context] 🔍 MULTI_QUERY=true → running the doc-pool hybrid search (PER_POOL_K=${PER_POOL_K})`);
 
                 let mergedPreGraph: HybridSearchResult[];
+                // Used by the prose-graph re-merge below.
+                let mergePools: { results: HybridSearchResult[]; weight: number; name?: string }[] = [];
+                let docPool: HybridSearchResult[] = [];
 
                 if (rewrite.kind === 'split' && rewrite.left && rewrite.right) {
                     // Comparison-split fan-out: run the per-subject pipeline
                     // twice, outer-RRF the two pre-graph merges with weights
-                    // 0.5/0.5. Graph-expansion (if enabled) runs once on the
-                    // outer-merged result with a single-pool re-merge.
+                    // 0.5/0.5. The prose-graph expansion (if enabled) runs once
+                    // on the outer-merged result with a single-pool re-merge.
                     console.log(`[Context] 🔀 split fan-out: left="${rewrite.left}" right="${rewrite.right}"`);
                     const [leftRun, rightRun] = await Promise.all([
                         this.runSubjectHybridPipeline(
                             rewrite.left,
                             rewrite.sparseExtra,
-                            codebasePath,
                             collectionName,
                             filterExpr,
                             PER_POOL_K,
@@ -2531,7 +1573,6 @@ export class Context {
                         this.runSubjectHybridPipeline(
                             rewrite.right,
                             rewrite.sparseExtra,
-                            codebasePath,
                             collectionName,
                             filterExpr,
                             PER_POOL_K,
@@ -2547,20 +1588,12 @@ export class Context {
                         mergeLimit,
                         this.getRrfK(),
                     );
-                    // For downstream graph-expansion re-merge and guarantee-
-                    // slots, use the outer-merged pool as the single base
-                    // (weight 1.0) and union the per-subject code/doc pools
-                    // for guarantee-slots.
                     mergePools = [{ results: mergedPreGraph, weight: 1.0 }];
-                    codePool = [...leftRun.codePool, ...rightRun.codePool];
                     docPool = [...leftRun.docPool, ...rightRun.docPool];
-                    notePoolRanks(leftRun.symbolRefsPool);
-                    notePoolRanks(rightRun.symbolRefsPool);
                 } else {
                     const single = await this.runSubjectHybridPipeline(
                         query,
                         rewrite.sparseExtra,
-                        codebasePath,
                         collectionName,
                         filterExpr,
                         PER_POOL_K,
@@ -2569,82 +1602,22 @@ export class Context {
                     );
                     mergedPreGraph = single.mergedPreGraph;
                     mergePools = single.mergePools;
-                    codePool = single.codePool;
                     docPool = single.docPool;
-                    notePoolRanks(single.symbolRefsPool);
                 }
 
                 let semanticMerged: SemanticSearchResult[] = mergedPreGraph.map((r) => this.toSemanticResult(r));
 
-                // rag-graph-layer Phase 3.5: graph-expansion. Build a 3rd
-                // pool from the pre-graph top-K's neighbours and re-merge
-                // with the original code/doc pools. The re-merge uses the
-                // same weighted RRF; graph weight is intentionally lower
-                // (default 0.6) so neighbours nudge order rather than
-                // dominate it.
-                this.logGraphStartupBanner(collectionName, codebasePath);
-                const graphExpand = this.getGraphExpand();
-                const collectionVersion = (envManager.get('COLLECTION_VERSION') || '').trim().toLowerCase();
-                // code-collection-split: v6 retains the v3 graph-schema
-                // (v3-3) so all downstream graph paths (expansion +
-                // comparison-bridge) accept both versions.
-                const v3Compatible = !collectionVersion || collectionVersion === 'v3' || collectionVersion === 'v6';
-                // audit-evidence-matching-and-bridge-reachability (2.1): GRAPH_EXPAND keeps the
-                // legacy version gate exactly as it is. The OPT-IN comparison bridge does not:
-                // a split address already speaks the v3 metadata contract — v6 is split and was
-                // allowlisted for that reason — so the generation NAME of a split index is not by
-                // itself a reason to refuse. The graph-schema gate, the caps and the stale-id
-                // fetch behaviour below are untouched, and the bridge still ships off.
-                const bridgeEligible = v3Compatible || this.getCollectionAddress(codebasePath).isSplit;
-                if (graphExpand >= 1 && v3Compatible) {
-                    const graphIndex = this.loadGraphIndex(codebasePath);
-                    if (graphIndex) {
-                        const seeds = semanticMerged.slice(0, this.getGraphSeedK());
-                        const neighbourIds = collectGraphCandidateIds(seeds, graphIndex);
-                        if (neighbourIds.length > 0) {
-                            // code-collection-split: graph candidates include
-                            // canonical_chunk_ids (code/docstring → code) and
-                            // mentioned_by_chunk_ids (mostly code, but
-                            // code_example chunks may show up via reverse
-                            // mentions). 'either' tries code first then prose;
-                            // legacy mode hits the single collection.
-                            const fetched = await this.fetchChunksByIds(codebasePath, neighbourIds, 'either', filterExpr);
-                            if (fetched.length > 0) {
-                                // Convert raw HybridSearchResult to seeds and
-                                // re-run the weighted RRF with a 3rd pool.
-                                const graphPoolMerge = [
-                                    ...mergePools,
-                                    { results: fetched, weight: this.getGraphPoolWeight(), name: 'graph' },
-                                ];
-                                const reMerged = this.weightedRrfMerge(
-                                    graphPoolMerge,
-                                    mergeLimit,
-                                    this.getRrfK(),
-                                );
-                                semanticMerged = reMerged.map((r) => this.toSemanticResult(r));
-                                console.log(`[Context] 🕸️  graph-expansion: ${neighbourIds.length} candidates, ${fetched.length} fetched, weight=${this.getGraphPoolWeight()}`);
-                            } else if (!filterExpr?.trim() && Date.now() - this.staleGraphChunkWarnedAt > 60_000) {
-                                this.staleGraphChunkWarnedAt = Date.now();
-                                console.warn(`[Context] ⚠️ graph index points to ${neighbourIds.length} chunk_id(s) not present in '${collectionName}'; consider reindex`);
-                            }
-                        }
-                    }
-                }
-
                 // prose-graph-deterministic §4: optional prose-graph
-                // expansion. Orthogonal to GRAPH_EXPAND (that hops code/symbol
-                // edges over the code collection; this hops deterministic
-                // narrative edges over the prose collection). Seeds come from
-                // the prose-pool top-K; their 1-hop neighbours form a separate
-                // `prose_graph_pool` merged into the outer weighted RRF with a
-                // reduced weight, before the reranker. Default-OFF → the index
-                // is never loaded and this block is a full no-op.
+                // expansion. Seeds come from the doc-pool top-K; their 1-hop
+                // neighbours form a separate `prose_graph_pool` merged into
+                // the outer weighted RRF with a reduced weight, before the
+                // reranker. Default-OFF → the index is never loaded and this
+                // block is a full no-op.
                 if (this.getProseGraphExpand()) {
                     const proseGraphIndex = this.loadProseGraphIndex(codebasePath);
                     if (proseGraphIndex) {
-                        // Prefer prose-pool (doc/code_example) hits as seeds;
-                        // fall back to the merged top-K when the doc pool is
-                        // empty. Non-prose seeds simply have no graph entries.
+                        // Prefer doc-pool hits as seeds; fall back to the
+                        // merged top-K when the doc pool is empty.
                         const proseSeedK = this.getProseGraphSeedK();
                         const proseSeeds = (docPool.length > 0
                             ? docPool.map((r) => this.toSemanticResult(r))
@@ -2652,9 +1625,7 @@ export class Context {
                         const cap = this.hasReranker() ? this.getRerankerInputK() : DEFAULT_RERANKER_INPUT_K;
                         const neighbourIds = collectProseGraphCandidateIds(proseSeeds, proseGraphIndex, cap).slice(0, cap);
                         if (neighbourIds.length > 0) {
-                            // Collection-aware: prose-graph chunk_ids live in
-                            // the prose collection under SPLIT_COLLECTIONS=true.
-                            const fetched = (await this.fetchChunksByIds(codebasePath, neighbourIds, 'prose', filterExpr)).slice(0, cap);
+                            const fetched = (await this.fetchChunksByIds(codebasePath, neighbourIds, filterExpr)).slice(0, cap);
                             if (fetched.length > 0) {
                                 const proseGraphMerge = [
                                     ...mergePools,
@@ -2678,74 +1649,6 @@ export class Context {
                             }
                         }
                     }
-                }
-
-                // rag-graph-comparison-bridge: 5th pool. Activated when the
-                // env-flag is on, the query is comparison-shaped, the graph
-                // supports the bridge schema, and the collections are eligible
-                // (legacy v3/v6, or split — see `bridgeEligible` above).
-                // Failure modes are silent (empty pool); the comparison-bridge
-                // module never throws and degrades to a no-op on missing data.
-                if (this.getComparisonBridgeEnabled() && bridgeEligible && isComparisonShape(query)) {
-                    const graphIndex = this.loadGraphIndex(codebasePath);
-                    if (graphIndex && graphIndex.supportsComparisonBridge()) {
-                        const seeds = semanticMerged.slice(0, this.getGraphSeedK());
-                        const bridge = buildComparisonBridgePool(seeds, graphIndex, {
-                            maxPartners: this.getComparisonBridgeMaxPartners(),
-                            maxPackageFanout: this.getComparisonBridgeMaxPackageFanout(),
-                            debug: this.getComparisonBridgeDebug(),
-                            queryId: query,
-                        });
-                        if (bridge.chunkIds.length > 0) {
-                            // code-collection-split: comparison-bridge seeds
-                            // only from content_type='code' chunks; partners
-                            // come from canonical_chunk_ids of symbols (code
-                            // or docstring) → always code-collection.
-                            const fetched = await this.fetchChunksByIds(codebasePath, bridge.chunkIds, 'code', filterExpr);
-                            if (fetched.length > 0) {
-                                const bridgePoolMerge = [
-                                    ...mergePools,
-                                    { results: fetched, weight: this.getComparisonBridgePoolWeight(), name: 'comparisonBridge' },
-                                ];
-                                const reMerged = this.weightedRrfMerge(
-                                    bridgePoolMerge,
-                                    mergeLimit,
-                                    this.getRrfK(),
-                                );
-                                // Build a set of bridge chunk_ids so the
-                                // marker is only applied to chunks the bridge
-                                // actually injected (not original RRF hits
-                                // that happen to share a chunk_id, although
-                                // the bridge filter guarantees disjointness).
-                                const bridgeIds = new Set(fetched.map((c) => c.document.id));
-                                semanticMerged = reMerged.map((r) => {
-                                    const s = this.toSemanticResult(r);
-                                    if (s.chunk_id && bridgeIds.has(s.chunk_id)) {
-                                        s.pool = 'comparisonBridge';
-                                    }
-                                    return s;
-                                });
-                                console.log(`[Context] 🌉 comparison-bridge: seeds=${bridge.seedsCount} pkg_hits=${bridge.packageHits} sup_hits=${bridge.supertypeHits} fetched=${fetched.length} weight=${this.getComparisonBridgePoolWeight()}`);
-                            } else if (!filterExpr?.trim() && Date.now() - this.staleGraphChunkWarnedAt > 60_000) {
-                                this.staleGraphChunkWarnedAt = Date.now();
-                                console.warn(`[Context] ⚠️ comparison-bridge points to ${bridge.chunkIds.length} chunk_id(s) not present in '${collectionName}'; consider reindex`);
-                            }
-                        }
-                    }
-                }
-
-                // Guarantee-slots: defend top-N domain coverage when no
-                // reranker is in front of us. Disabled when reranker is
-                // active because the reranker handles domain balance.
-                if (!this.hasReranker() && (codePool.length > 0 || docPool.length > 0)) {
-                    semanticMerged = this.applyGuaranteeSlots(
-                        semanticMerged,
-                        codePool.map((r) => this.toSemanticResult(r)),
-                        docPool.map((r) => this.toSemanticResult(r)),
-                        topK,
-                        DEFAULT_GUARANTEE_CODE,
-                        DEFAULT_GUARANTEE_DOC
-                    );
                 }
 
                 mergedResults = semanticMerged;
@@ -2776,77 +1679,14 @@ export class Context {
             }
 
             console.log(`[Context] 🔍 Raw merged results count: ${mergedResults.length}`);
-            // reserve-slots-for-reference-chunks: the marker goes on here, not
-            // at the pool, because graph / prose-graph / bridge re-merges each
-            // rebuild the semantic results from scratch and would drop it. A
-            // chunk another pool has already claimed keeps that claim.
-            // At the default (0 slots) nothing reads this marker, so nothing
-            // is written: "the default path is untouched" is then true by
-            // construction rather than by auditing every reader of `pool`.
-            if (this.getSymbolRefsBypassSlots() > 0 && symbolRefsRank.size > 0) {
-                for (const r of mergedResults) {
-                    if (!r.pool && r.chunk_id && symbolRefsRank.has(r.chunk_id)) r.pool = 'symbolRefs';
-                }
-            }
             const dedupedResults = this.deduplicateResults(mergedResults);
             console.log(`[Context] ✅ Found ${mergedResults.length} results, ${dedupedResults.length} after dedup`);
 
             this.maybeStagePreRerankCandidates(query, dedupedResults);
 
-            // Phase R (rag-code-intent-recall): when the query is a
-            // strictly-anchored qualified name AND code-intent only, allow
-            // bypass of the cross-encoder reranker. Cross-encoders trained on
-            // NL-QA distribute mass over surface-similar wrong-subject chunks
-            // for short identifier queries; the merged-RRF order (now
-            // boosted by the symbol-routing pool) is more reliable on these.
-            const rerankerBypassed = this.shouldBypassReranker(query, intent);
-
-            // rag-comparison-bridge-reranker-bypass: when bypass slots > 0 and
-            // the candidate pool contains chunks marker'd `pool:
-            // 'comparisonBridge'`, reserve N slots in the final top-K for the
-            // highest-RRF-ranked bridge chunks and send only the rest to the
-            // reranker. Mirrors the `RERANKER_BYPASS_FOR_QUALIFIED_NAME`
-            // precedent at the same call site but partitions by pool marker
-            // instead of query shape. When `bypassSlots = 0`, there are no
-            // bridge chunks, or the qualified-name bypass already short-
-            // circuited the reranker, the path collapses identically to the
-            // pre-change behavior.
-            const bypassSlots = (this.hasReranker() && !rerankerBypassed)
-                ? this.getComparisonBridgeBypassSlots()
-                : 0;
-            const { reserved: reservedBridge, rerankInput: afterBridge } = this.partitionForBridgeBypass(
-                dedupedResults,
-                topK,
-                bypassSlots,
-            );
-            if (reservedBridge.length > 0 && this.getComparisonBridgeDebug()) {
-                console.log(`[comparison-bridge-bypass] reserved=${reservedBridge.length} rerank_input=${afterBridge.length} final=${topK}`);
-            }
-            // reserve-slots-for-reference-chunks: the same partition, for the
-            // pool that knows what a reference is. The reranker cuts labelled
-            // dependents out of its own input — 11 at the served weight, 51 at
-            // 1.5, some handed to it at rank 1 — so a bounded number of slots
-            // are decided by the pool's own order instead. Default 0: the
-            // partition returns the list untouched and this is a no-op.
-            const refSlots = (this.hasReranker() && !rerankerBypassed)
-                ? this.getSymbolRefsBypassSlots()
-                : 0;
-            const { reserved: reservedRefs, rerankInput } = this.partitionForBridgeBypass(
-                afterBridge,
-                Math.max(topK - reservedBridge.length, 0),
-                refSlots,
-                'symbolRefs',
-                (r) => (r.chunk_id ? symbolRefsRank.get(r.chunk_id) ?? Number.MAX_SAFE_INTEGER : Number.MAX_SAFE_INTEGER),
-            );
-            if (reservedRefs.length > 0) {
-                console.log(`[symbol-refs-bypass] reserved=${reservedRefs.length} rerank_input=${rerankInput.length} final=${topK}`);
-            }
-            const rerankerSlots = Math.max(topK - reservedBridge.length - reservedRefs.length, 0);
-            const rerankedRest = await this.rerankForFinalResults(query, rerankInput, rerankerSlots, rerankerBypassed);
-            const finalResults = [...reservedBridge, ...reservedRefs, ...rerankedRest].slice(0, topK);
-            if (rerankerBypassed) {
-                console.log(`[Context] ⏭️  reranker bypassed for qualified-name code query "${query}"`);
-            }
+            // Every query goes through the reranker when one is attached (the
+            // qualified-name bypass was tuned for code rows and left with them).
+            const finalResults = await this.applyReranker(query, dedupedResults, topK);
 
             // knowledge-router: concept-span content-type quota. Runs AFTER
             // the reranker (unlike applyGuaranteeSlots, which is off when a
@@ -2856,25 +1696,14 @@ export class Context {
                 ? this.applyConceptSpanQuota(finalResults, dedupedResults, topK)
                 : finalResults;
             // prefer-the-named-engine-family: prose from outside every engine
-            // family the query names moves below the rest; code never moves,
-            // nothing is dropped. No-op unless NAMED_FAMILY_DOC_DEMOTION=true.
+            // family the query names moves below the rest; nothing is dropped.
+            // No-op unless NAMED_FAMILY_DOC_DEMOTION=true.
             const quotaResults = this.applyNamedFamilyDocDemotion(query, conceptResults, codebasePath);
 
             if (quotaResults.length > 0) {
                 console.log(`[Context] 🔍 Top result score: ${quotaResults[0].score}, path: ${quotaResults[0].relativePath}`);
             }
-            // Before attachCandidateSymbols: that call awaits the symbol
-            // vocabulary and is not wrapped, so a malformed .symbols-vocab.json
-            // would take the diagnostic down with a search whose retrieval was
-            // fine. The dump needs nothing it produces.
-            this.flushPreRerankCandidateDump(quotaResults, {
-                topK,
-                rerankerBypassed,
-                reservedBridgeSlots: reservedBridge.length,
-                reservedRefSlots: reservedRefs.length,
-                multiQuery,
-            });
-            await this.attachCandidateSymbols(quotaResults, codebasePath);
+            this.flushPreRerankCandidateDump(quotaResults, { topK, multiQuery });
             return quotaResults;
         } else {
             // Regular semantic search
@@ -2912,59 +1741,19 @@ export class Context {
             const dedupedResults = this.deduplicateResults(results);
             console.log(`[Context] ✅ Found ${results.length} results, ${dedupedResults.length} after dedup`);
             // prefer-the-named-engine-family: the same final step as the hybrid path.
-            const finalResults = this.applyNamedFamilyDocDemotion(query, dedupedResults, codebasePath);
-            await this.attachCandidateSymbols(finalResults, codebasePath);
-            return finalResults;
+            return this.applyNamedFamilyDocDemotion(query, dedupedResults, codebasePath);
         }
     }
 
     /**
-     * Phase 3: extract candidate symbol names from the final result pool and
-     * attach them to the first result. The list belongs to the response (not
-     * the chunk), but staying inside SemanticSearchResult keeps the existing
-     * return-shape contract intact for older callers.
-     */
-    private async attachCandidateSymbols(
-        results: SemanticSearchResult[],
-        codebasePath: string,
-    ): Promise<void> {
-        if (!results || results.length === 0) return;
-        const vocabulary = (await this.loadSymbolVocabulary(codebasePath)) ?? undefined;
-        const candidates = extractCandidateSymbols(results, { vocabulary });
-        if (candidates.length === 0) return;
-        results[0].candidateSymbols = candidates;
-        console.log(`[Context] 🧩 Candidate symbols (top ${candidates.length}): ${candidates.slice(0, 5).join(', ')}${candidates.length > 5 ? ', …' : ''}`);
-    }
-
-    /**
-     * rag-graph-layer Phase 3.5: batch-fetch chunks by their Milvus
-     * primary key. Returns a HybridSearchResult[] with score=1 (ranking
-     * within the graph pool comes from the weighted RRF over its
-     * insertion order; the per-channel score is irrelevant since the
-     * pool is already a curated 1-hop expansion). Missing ids are
-     * silently dropped per spec scenario "Side-файл stale".
-     */
-    /**
-     * Batch-fetch chunks by Milvus primary key.
-     *
-     * code-collection-split: in split mode the resolver needs to know
-     * which collection holds each chunk_id. Behavior is driven by `mode`:
-     *   - 'code'   → query code-collection only (comparison-bridge,
-     *                graph canonical_chunk_ids, symbol-refs).
-     *   - 'prose'  → query prose-collection only (reserved; no caller
-     *                currently uses it).
-     *   - 'either' → query code-collection first; whatever id's are not
-     *                found there are looked up in the prose-collection
-     *                (graph mentioned_by_chunk_ids may include
-     *                code_example chunks).
-     *
-     * In legacy (non-split) mode `addr.legacy` is hit directly and
-     * `mode` is ignored — behavior is byte-stable.
+     * Batch-fetch chunks of the prose collection by Milvus primary key. Returns
+     * HybridSearchResult[] with score=1 (ranking within the prose-graph pool
+     * comes from the weighted RRF over its insertion order). Missing ids are
+     * silently dropped.
      */
     private async fetchChunksByIds(
         codebasePath: string,
         ids: string[],
-        mode: 'code' | 'prose' | 'either' = 'either',
         scopeFilter?: string,
     ): Promise<HybridSearchResult[]> {
         if (ids.length === 0) return [];
@@ -2984,15 +1773,7 @@ export class Context {
             'imports', 'extends', 'implements', 'mentioned_symbols',
         ];
 
-        // code-collection-split: pick targets and per-target fetch loop.
-        const addr = this.getCollectionAddress(codebasePath);
-        const targets: string[] = !addr.isSplit
-            ? [addr.legacy]
-            : mode === 'code'
-                ? [addr.code]
-                : mode === 'prose'
-                    ? [addr.prose]
-                    : [addr.code, addr.prose]; // 'either' — code first, then prose
+        const targets: string[] = [this.getCollectionName(codebasePath)];
 
         const byId = new Map<string, Record<string, any>>();
         for (const target of targets) {
@@ -3092,9 +1873,7 @@ export class Context {
     /**
      * prose-graph-mcp-tool: batch-fetch prose-collection chunks by chunk_id
      * for `expand_context`, projected onto the external SemanticSearchResult
-     * shape. Collection-aware via the existing fetch path: the prose
-     * collection (`hybrid_v6_prose_<hash>`) under SPLIT_COLLECTIONS=true, the
-     * single legacy collection otherwise. Stale ids absent from Milvus are
+     * shape, from the prose collection. Stale ids absent from Milvus are
      * silently dropped (spec «Stale neighbour chunk_id skipped without
      * error»), so the returned array may be shorter than `ids`; input order
      * is preserved for the surviving ids.
@@ -3103,7 +1882,7 @@ export class Context {
         codebasePath: string,
         ids: string[],
     ): Promise<SemanticSearchResult[]> {
-        const fetched = await this.fetchChunksByIds(codebasePath, ids, 'prose');
+        const fetched = await this.fetchChunksByIds(codebasePath, ids);
         return fetched.map((r) => this.toSemanticResult(r));
     }
 
@@ -3163,65 +1942,6 @@ export class Context {
      * On reranker error we fall back to RRF order — search must not fail
      * because the sidecar hiccupped.
      */
-    /**
-     * rag-comparison-bridge-reranker-bypass: split the post-dedup candidate
-     * list into `reserved` (bridge chunks that bypass the reranker) and
-     * `rerankInput` (everything else, including leftover bridge chunks past
-     * `bypassSlots` — they still see the reranker so they can compete on
-     * cross-encoder score). Pure function; no env reads — callers compute
-     * `bypassSlots` upstream and gate qualified-name-bypass / no-reranker
-     * cases by passing `0`.
-     */
-    private partitionForBridgeBypass(
-        candidates: SemanticSearchResult[],
-        topK: number,
-        bypassSlots: number,
-        poolMarker: PoolMarker = 'comparisonBridge',
-        rankOf?: (r: SemanticSearchResult) => number,
-    ): { reserved: SemanticSearchResult[]; rerankInput: SemanticSearchResult[] } {
-        if (bypassSlots <= 0) {
-            return { reserved: [], rerankInput: candidates };
-        }
-        const bridgeChunks = candidates.filter((r) => r.pool === poolMarker);
-        if (bridgeChunks.length === 0) {
-            return { reserved: [], rerankInput: candidates };
-        }
-        const reservationCount = Math.min(bypassSlots, bridgeChunks.length, topK);
-        // Without `rankOf` the candidates' own (merged-RRF) order decides,
-        // which is what the comparison bridge has always done. The references
-        // pool passes its own rank instead (D2): the merged score is the
-        // quantity already measured not to protect these chunks, so reserving
-        // by it would reserve whichever reference the code pool also liked —
-        // the one the reranker was least likely to cut anyway.
-        const ordered = rankOf
-            ? [...bridgeChunks].sort((a, b) => rankOf(a) - rankOf(b))
-            : bridgeChunks;
-        const reserved = ordered.slice(0, reservationCount);
-        const reservedSet = new Set<SemanticSearchResult>(reserved);
-        const rerankInput = candidates.filter((r) => !reservedSet.has(r));
-        return { reserved, rerankInput };
-    }
-
-    /**
-     * The skip-or-rerank decision the final results pass through (#131).
-     * Extracted so the vendored suite can pin it with a reranker attached:
-     * with a reranker present, an engaged qualified-name bypass skips the
-     * cross-encoder entirely — the merged-RRF order passes through as the
-     * final order — and a bypass that does not engage hands the sliced input
-     * to `applyReranker`. Behaviour-preserving extraction; the search
-     * pipeline's call site is the single consumer.
-     */
-    private async rerankForFinalResults(
-        query: string,
-        rerankInput: SemanticSearchResult[],
-        rerankerSlots: number,
-        rerankerBypassed: boolean,
-    ): Promise<SemanticSearchResult[]> {
-        return this.hasReranker() && !rerankerBypassed
-            ? await this.applyReranker(query, rerankInput, rerankerSlots)
-            : rerankInput.slice(0, rerankerSlots);
-    }
-
     private async applyReranker(
         query: string,
         candidates: SemanticSearchResult[],
@@ -3259,90 +1979,11 @@ export class Context {
     }
 
     /**
-     * Phase 0+ guarantee-slots: when the merged top-N is dominated by one
-     * domain, swap in the next-best candidates from the under-represented
-     * domain until the floor is met. Operates after RRF, before final cut.
-     */
-    private applyGuaranteeSlots(
-        merged: SemanticSearchResult[],
-        codePool: SemanticSearchResult[],
-        docPool: SemanticSearchResult[],
-        topK: number,
-        minCode: number,
-        minDoc: number
-    ): SemanticSearchResult[] {
-        // Operate on a wider window so we have room to demote without
-        // losing strong general candidates from the merged list.
-        const windowSize = Math.max(topK * 2, topK + minCode + minDoc);
-        const window = merged.slice(0, windowSize);
-        const tail = merged.slice(windowSize);
-
-        const isCode = (r: SemanticSearchResult) => CODE_DOMAIN_TYPES.has(r.content_type || '');
-        const isDoc = (r: SemanticSearchResult) => DOC_DOMAIN_TYPES.has(r.content_type || '');
-
-        const idsInWindow = new Set<string>();
-        const dedupKey = (r: SemanticSearchResult) => `${r.relativePath}#${r.startLine}-${r.endLine}`;
-        for (const r of window) idsInWindow.add(dedupKey(r));
-
-        // Slice the head: we never reorder the absolute top-1 because that
-        // would override the strongest signal across both pools.
-        const head = window.slice(0, 1);
-        const body = window.slice(1);
-
-        const top = head.concat(body).slice(0, topK);
-        let codeCount = top.filter(isCode).length;
-        let docCount = top.filter(isDoc).length;
-
-        const minCodeEffective = Math.min(minCode, codePool.length);
-        const minDocEffective = Math.min(minDoc, docPool.length);
-
-        const promoteFromPool = (
-            pool: SemanticSearchResult[],
-            need: number,
-            counterPredicate: (r: SemanticSearchResult) => boolean,
-        ) => {
-            if (need <= 0) return;
-            for (const candidate of pool) {
-                if (need <= 0) break;
-                const key = dedupKey(candidate);
-                if (idsInWindow.has(key)) continue;
-                // Find the lowest-ranked counterPredicate item in the
-                // current top to evict.
-                let evictIdx = -1;
-                for (let i = top.length - 1; i >= 1; i--) {
-                    if (counterPredicate(top[i])) { evictIdx = i; break; }
-                }
-                if (evictIdx === -1) break;
-                top[evictIdx] = candidate;
-                idsInWindow.add(key);
-                need--;
-            }
-        };
-
-        if (codeCount < minCodeEffective) {
-            promoteFromPool(codePool, minCodeEffective - codeCount, isDoc);
-        }
-        // Recount before doc pass so we don't churn slots we just filled.
-        codeCount = top.filter(isCode).length;
-        docCount = top.filter(isDoc).length;
-        if (docCount < minDocEffective) {
-            promoteFromPool(docPool, minDocEffective - docCount, isCode);
-        }
-
-        // Stitch back the tail of the wider window so callers that ask for
-        // more than topK still get their longer list (the slice(0, topK) at
-        // the call-site will trim it down).
-        const remainder = window.slice(topK);
-        return top.concat(remainder).concat(tail);
-    }
-
-    /**
      * knowledge-router: concept-span content-type quota. For
      * query_shape=concept, guarantee the post-reranker top-N spans >=2
      * distinct content_types from {doc, code, code_example}.
      *
-     * Unlike applyGuaranteeSlots (disabled when a reranker is active), this
-     * runs AFTER the reranker and perturbs its order minimally: it promotes
+     * This runs AFTER the reranker and perturbs its order minimally: it promotes
      * exactly ONE chunk of a missing content_type — the highest-RRF-ranked
      * such candidate — evicting the lowest-ranked chunk of the
      * over-represented type. No-op when the top-N already spans >=2 types or
@@ -3405,62 +2046,6 @@ export class Context {
             `→ slot ${evictIdx + 1}, evicted ${evicted.content_type} ${dedupKey(evicted)}`,
         );
         return result;
-    }
-
-    /**
-     * Phase R (rag-code-intent-recall): decide whether to skip the
-     * cross-encoder reranker for the current query. Gated by env
-     * RERANKER_BYPASS_FOR_QUALIFIED_NAME (default false). Same intent gate
-     * as the symbol-routing pool — code-intent only, no doc tokens, query
-     * must parse as a strictly-anchored qualified name.
-     */
-    private shouldBypassReranker(query: string, intent: { codeSignal: boolean; docSignal: boolean }): boolean {
-        if ((process.env.RERANKER_BYPASS_FOR_QUALIFIED_NAME || 'false').toLowerCase() !== 'true') return false;
-        // Same intent gate as buildSymbolPoolFilter: codeSignal alone, since
-        // the anchored parseQualifiedName already rejects embedded NL like
-        // "Lambda.fold reduce list to single value".
-        if (!intent.codeSignal) return false;
-        return parseQualifiedName(query) !== null;
-    }
-
-    /**
-     * Phase C (rag-code-intent-recall): build a Milvus filter expression for
-     * the symbol-routing pool, or return null when any gate fails (env off,
-     * intent mismatch, query is not a qualified name, vocab missing
-     * className). Pure read-side — no side effects beyond a debug log.
-     */
-    private async buildSymbolPoolFilter(
-        query: string,
-        intent: { codeSignal: boolean; docSignal: boolean },
-        codebasePath: string,
-    ): Promise<string | null> {
-        if ((process.env.SYMBOL_ROUTING || 'true').toLowerCase() === 'false') return null;
-        // Gate per spec: codeSignal must be true. Embedded NL is already
-        // rejected by parseQualifiedName's anchored regex, so we don't need
-        // an additional !docSignal check (which would falsely exclude
-        // multi-component qualified names like `haxe.io.Path.join` that the
-        // classifier flags as docSignal due to >=3 identifier-shaped words).
-        if (!intent.codeSignal) return null;
-        const parsed = parseQualifiedName(query);
-        if (!parsed) return null;
-        let vocab: ReadonlySet<string> | null = null;
-        try {
-            vocab = await this.loadSymbolVocabulary(codebasePath);
-        } catch (err) {
-            console.warn(`[Context] ⚠️ symbol-vocab load failed: ${err}`);
-            return null;
-        }
-        if (!vocab) {
-            console.warn('[Context] ⚠️ symbol-routing skipped: no .symbols-vocab.json available');
-            return null;
-        }
-        const filterExpr = buildSymbolFilter({ parsed, vocab });
-        if (!filterExpr) {
-            console.log(`[Context] 🔍 symbol-routing skipped for "${query}" (className "${parsed.className}" not in vocab)`);
-            return null;
-        }
-        console.log(`[Context] 🔎 symbol-routing pool engaged for "${query}" → ${filterExpr.slice(0, 120)}${filterExpr.length > 120 ? '…' : ''}`);
-        return filterExpr;
     }
 
     /**
@@ -3535,9 +2120,6 @@ export class Context {
         finalResults: SemanticSearchResult[],
         meta: {
             topK: number;
-            rerankerBypassed: boolean;
-            reservedBridgeSlots: number;
-            reservedRefSlots: number;
             multiQuery: boolean;
         },
     ): void {
@@ -3578,23 +2160,12 @@ export class Context {
                 topK: meta.topK,
                 rerankerInputK: this.hasReranker() ? this.getRerankerInputK() : null,
                 rerankerOutputK: this.hasReranker() ? this.getRerankerOutputK() : null,
-                // Without this a bypassed reranker is indistinguishable from
-                // one that ran: on a qualified-name query the "cut" is the RRF
-                // order itself, and RERANKER_BYPASS_FOR_QUALIFIED_NAME is
-                // served on. Bridge-reserved slots skip the reranker the same
-                // way.
-                rerankerBypassed: meta.rerankerBypassed,
-                reservedBridgeSlots: meta.reservedBridgeSlots,
-                reservedRefSlots: meta.reservedRefSlots,
                 // MULTI_QUERY=false never reaches weightedRrfMerge, so every
                 // row would read `pools: []` — absence of provenance, not
                 // absence of the pool.
                 multiQuery: meta.multiQuery,
-                // A re-merge that rebuilds from the base pools discards an
-                // earlier expansion pool's contribution while its provenance
-                // entries remain. Both expansions are served off; when they
-                // are off, `pools` is exact.
-                graphExpand: this.getGraphExpand(),
+                // The prose-graph re-merge rebuilds from the base pools; with it
+                // off (served), `pools` is exact.
                 proseGraphExpand: this.getProseGraphExpand(),
                 candidates: staged.rows,
                 // Each domain pool before the merge, in its own order; a
@@ -3751,388 +2322,9 @@ export class Context {
     }
 
     /**
-     * Phase 3: filename for the per-codebase symbol vocabulary cache. We
-     * stash it next to the codebase so a `git clean` style refresh wipes
-     * the stale vocab automatically.
-     *
-     * This is the path a build WRITES, and it is never overridden: the side build
-     * (`infra/side-index-build.js`) snapshots and restores the root files it knows by
-     * name, and a build that wrote somewhere else would slip past that guarantee — and
-     * would overwrite the very vocabulary the run was told to filter through, so a second
-     * run of the same build would use a different one.
-     */
-    private getSymbolVocabPath(codebasePath: string): string {
-        return path.join(codebasePath, '.symbols-vocab.json');
-    }
-
-    /**
-     * The vocabulary a build FILTERS THROUGH, which `SYMBOL_VOCAB_FILE` may point at a
-     * different file under the same root, the way `CHUNK_CONTEXT_FILE` already does for the
-     * chunk-context store. Read-only by construction: see `getSymbolVocabPath`.
-     *
-     * The value is a path that must resolve inside the codebase root — a vocabulary from
-     * another corpus would silently gate this corpus's reference edges. An absolute path
-     * inside the root is accepted; anything that escapes is refused.
-     */
-    private getSymbolVocabReadPath(codebasePath: string): string {
-        const override = (envManager.get('SYMBOL_VOCAB_FILE') || '').trim();
-        if (!override) return this.getSymbolVocabPath(codebasePath);
-        const resolved = path.resolve(codebasePath, override);
-        const root = path.resolve(codebasePath);
-        if (resolved !== root && !resolved.startsWith(root + path.sep)) {
-            throw new Error(`SYMBOL_VOCAB_FILE must resolve inside the codebase root: got ${override}`);
-        }
-        return resolved;
-    }
-
-    /**
-     * Fail a build before it starts rather than after it finishes.
-     *
-     * The index-time read of the vocabulary is best-effort and catches everything, which is
-     * right when the file is simply absent on a fresh corpus. With `SYMBOL_VOCAB_FILE` set
-     * it is exactly wrong: a misspelled name is an ENOENT, the catch turns it into "no
-     * vocabulary", `collectReferencedSymbols` then returns `[]` for every chunk, and two
-     * hours later the index ships with no reference edges at all and nothing in the log
-     * says why. So when the override is set, the file has to be there and parse, now.
-     */
-    private assertSymbolVocabOverrideUsable(codebasePath: string): void {
-        if (!(envManager.get('SYMBOL_VOCAB_FILE') || '').trim()) return;
-        const vocabPath = this.getSymbolVocabReadPath(codebasePath);
-        let parsed: any;
-        try {
-            parsed = JSON.parse(fs.readFileSync(vocabPath, 'utf-8'));
-        } catch (err) {
-            throw new Error(`SYMBOL_VOCAB_FILE=${vocabPath} could not be read or parsed: ${err}`);
-        }
-        if (!Array.isArray(parsed?.symbols) || parsed.symbols.length === 0) {
-            throw new Error(`SYMBOL_VOCAB_FILE=${vocabPath} carries no 'symbols' array; every reference edge would be dropped`);
-        }
-    }
-
-    /**
-     * Write the symbol vocabulary collected during indexCodebase. Best-effort:
-     * a write failure is logged but does not abort the indexing run, since the
-     * vocab only gates search-time false-positive filtering.
-     */
-    private async persistSymbolVocabulary(codebasePath: string): Promise<void> {
-        const collected = this.indexedSymbols;
-        this.indexedSymbols = null;
-        if (!collected || collected.size === 0) return;
-        const vocabPath = this.getSymbolVocabPath(codebasePath);
-        const sorted = Array.from(collected).sort();
-        const payload = JSON.stringify({
-            symbols: sorted,
-            generatedAt: new Date().toISOString(),
-            // name-declarations-and-refresh-the-vocabulary: the reader logs this, and a file
-            // without it reads as "unstated provenance" forever after the first build
-            // rewrites it — which would undo the very thing that log line was added for.
-            derived_from: `the symbols indexCodebase harvested from ${codebasePath}`,
-        }, null, 2);
-        try {
-            await fs.promises.writeFile(vocabPath, payload, 'utf-8');
-            this.symbolVocabCache.set(vocabPath, new Set(sorted));
-            console.log(`[Context] 📚 Wrote symbol vocabulary (${sorted.length} unique symbols) → ${vocabPath}`);
-        } catch (err) {
-            console.warn(`[Context] ⚠️ Failed to persist symbol vocabulary: ${err}`);
-        }
-    }
-
-    /**
-     * rag-graph-layer Phase 2 + rag-graph-comparison-bridge + rag-graph-abstract-typedef-edges:
-     * build `.symbols-graph.json` from the per-run accumulator and write it
-     * next to `.symbols-vocab.json`.
-     *
-     * Schema (`v3-3`, additive over v3-2):
-     * ```
-     * {
-     *   "version": "v3-3",
-     *   "by_symbol": {                       // unchanged top-level shape
-     *     "<symbol_name>": {
-     *       "canonical_chunk_ids": [...],
-     *       "mentioned_by_chunk_ids": [...],
-     *       "abstract_underlying": [...],    // v3-3: per-abstract forward types
-     *       "typedef_alias": "<type>"        // v3-3: per-typedef alias target
-     *     }
-     *   },
-     *   "by_package": {                      // v3-2: cross-subject siblings
-     *     "<pkg>": ["<symbol_name>", ...]    // dedup, alphabetical, cap 30
-     *   },
-     *   "by_supertype": {                    // v3-2: interface/abstract polymorphism
-     *     "<supertype>": ["<symbol_name>", ...]
-     *   },
-     *   "by_abstract_underlying": {          // v3-3: Haxe abstract underlying/from/to
-     *     "<typeName>": ["<symbol_name>", ...]
-     *   },
-     *   "by_typedef_alias": {                // v3-3: Haxe typedef alias targets
-     *     "<typeName>": ["<symbol_name>", ...]
-     *   }
-     * }
-     * ```
-     *
-     * Package derivation per chunk: parent_symbol (if set) ∥ file-path-based
-     * directory (Haxe-aware: strips `_std/` target prefix and `haxe/code/haxe/std/`
-     * source root). Empty package → symbol skipped from by_package.
-     */
-    private async persistGraphSideIndex(codebasePath: string): Promise<void> {
-        const accumulator = this.graphAccumulator;
-        this.graphAccumulator = null;
-        if (!accumulator) return;
-
-        const chunks = accumulator.snapshot();
-        if (chunks.length === 0) return;
-
-        // rag-graph-layer Phase 2.1: per-symbol map. Code chunks contribute
-        // to canonical_chunk_ids (after demote-marker dedup); doc / code_example
-        // chunks contribute to mentioned_by_chunk_ids per their mentioned_symbols.
-        const markers = this.getPathDemoteMarkers();
-        const hasDemoteMarker = (p: string): boolean => {
-            const segments = (p || '').split('/');
-            return segments.some((seg) => markers.includes(seg));
-        };
-
-        // Vocab gate (spec D8 R4): keep only known-vocab symbols in the
-        // mentioned-by edges so docs talking about JS-stdlib `array.push`
-        // don't pull random chunks. If vocab is unavailable, no gate.
-        const vocab = await this.loadSymbolVocabulary(codebasePath);
-        const inVocab = (sym: string): boolean => {
-            if (!vocab || vocab.size === 0) return true;
-            if (vocab.has(sym)) return true;
-            if (sym.includes('.')) {
-                for (const seg of sym.split('.')) {
-                    if (vocab.has(seg)) return true;
-                }
-            }
-            return false;
-        };
-
-        // Group code chunks by symbol_name, then pick canonicals (no demote
-        // marker in path). When all candidates are non-canonical (e.g. the
-        // symbol only exists in a vendored copy), keep them all so the graph
-        // never references a missing chunk.
-        const codeBySymbol = new Map<string, GraphAccumulatorChunk[]>();
-        const mentionedBySymbol = new Map<string, string[]>();
-        const MENTIONED_CAP = 20; // rag-graph-layer Phase 2.2
-
-        for (const c of chunks) {
-            if (c.contentType === 'code' && c.symbolName) {
-                const bucket = codeBySymbol.get(c.symbolName) || [];
-                bucket.push(c);
-                codeBySymbol.set(c.symbolName, bucket);
-            }
-            if ((c.contentType === 'doc' || c.contentType === 'code_example') && c.mentionedSymbols) {
-                for (const sym of c.mentionedSymbols) {
-                    if (!inVocab(sym)) continue;
-                    const bucket = mentionedBySymbol.get(sym) || [];
-                    if (bucket.length < MENTIONED_CAP) {
-                        bucket.push(c.chunkId);
-                        mentionedBySymbol.set(sym, bucket);
-                    }
-                }
-            }
-        }
-
-        // serve-a-symbol-graph-of-the-served-index: symbol names are DATA. In a plain `{}`,
-        // `bySymbol['constructor']` reads Object.prototype.constructor, so the entry was
-        // dropped and its fields were written onto the global `Object`; `toString`,
-        // `valueOf`, `hasOwnProperty` and `__proto__` fared the same. No prototype, no
-        // inherited names. JSON.stringify writes a null-prototype object like any other.
-        const bySymbol: Record<string, {
-            canonical_chunk_ids: string[];
-            mentioned_by_chunk_ids: string[];
-            abstract_underlying?: string[];
-            typedef_alias?: string;
-        }> = Object.create(null);
-
-        // rag-graph-comparison-bridge: v3-2 inverted indexes. Built from
-        // every canonical chunk (post-demote-marker filter), not just the
-        // first one — so symbols with multi-target overrides (Haxe stdlib
-        // or any monorepo with per-platform copies) appear in every bucket
-        // their canonicals span. At runtime the bridge derives the seed's
-        // pkg from the seed's own relativePath, so it naturally lands in
-        // the bucket containing its same-directory peers.
-        const BUCKET_CAP = 30;
-        const byPackageSets = new Map<string, Set<string>>();
-        const bySupertypeSets = new Map<string, Set<string>>();
-        const byAbstractUnderlyingSets = new Map<string, Set<string>>();
-        const byTypedefAliasSets = new Map<string, Set<string>>();
-
-        const addToBucket = (
-            bucketMap: Map<string, Set<string>>,
-            key: string,
-            value: string,
-        ): void => {
-            if (!key || !value) return;
-            let bucket = bucketMap.get(key);
-            if (!bucket) {
-                bucket = new Set<string>();
-                bucketMap.set(key, bucket);
-            }
-            bucket.add(value);
-        };
-
-        for (const [sym, bucket] of codeBySymbol.entries()) {
-            const canonicals = bucket.filter((b) => !hasDemoteMarker(b.relativePath));
-            const chosen = canonicals.length > 0 ? canonicals : bucket;
-            // Stable order: shortest path first, then accumulator order.
-            chosen.sort((a, b) => {
-                const segA = (a.relativePath || '').split('/').length;
-                const segB = (b.relativePath || '').split('/').length;
-                if (segA !== segB) return segA - segB;
-                return 0;
-            });
-            const ids = chosen.map((c) => c.chunkId);
-            const entry = bySymbol[sym] || { canonical_chunk_ids: [], mentioned_by_chunk_ids: [] };
-            entry.canonical_chunk_ids = ids;
-            // rag-graph-abstract-typedef-edges: collapse per-chunk abstract
-            // relations into a per-symbol union — if a symbol has multiple
-            // canonical chunks (e.g. multi-target Haxe stdlib), every
-            // target's relations participate in the forward attribute.
-            const absUnderlying = new Set<string>();
-            let typedefAlias: string | undefined;
-            for (const c of chosen) {
-                if (c.abstractUnderlying) {
-                    for (const t of c.abstractUnderlying) {
-                        if (t) absUnderlying.add(t);
-                    }
-                }
-                if (c.typedefAlias && !typedefAlias) typedefAlias = c.typedefAlias;
-            }
-            if (absUnderlying.size > 0) entry.abstract_underlying = Array.from(absUnderlying).sort();
-            if (typedefAlias) entry.typedef_alias = typedefAlias;
-            bySymbol[sym] = entry;
-            // Feed every canonical chunk into the inverted indexes (each
-            // contributes the symbol to its own derived package + any
-            // supertypes / abstract-underlying / typedef-alias targets
-            // declared on that chunk).
-            for (const c of chosen) {
-                const pkg = c.parentSymbol || derivePackageFromPath(c.relativePath);
-                if (pkg) addToBucket(byPackageSets, pkg, sym);
-                if (c.extendsName) addToBucket(bySupertypeSets, c.extendsName, sym);
-                if (c.implementsList) {
-                    for (const s of c.implementsList) {
-                        if (s) addToBucket(bySupertypeSets, s, sym);
-                    }
-                }
-                if (c.abstractUnderlying) {
-                    for (const t of c.abstractUnderlying) {
-                        if (t) addToBucket(byAbstractUnderlyingSets, t, sym);
-                    }
-                }
-                if (c.typedefAlias) {
-                    addToBucket(byTypedefAliasSets, c.typedefAlias, sym);
-                }
-            }
-        }
-
-        for (const [sym, ids] of mentionedBySymbol.entries()) {
-            const entry = bySymbol[sym] || { canonical_chunk_ids: [], mentioned_by_chunk_ids: [] };
-            entry.mentioned_by_chunk_ids = ids;
-            bySymbol[sym] = entry;
-        }
-
-        const finalizeBucketMap = (m: Map<string, Set<string>>): Record<string, string[]> => {
-            // Same as `bySymbol`: a package or supertype called `__proto__` is a key.
-            const out: Record<string, string[]> = Object.create(null);
-            const keys = Array.from(m.keys()).sort();
-            for (const k of keys) {
-                const arr = Array.from(m.get(k)!).sort();
-                out[k] = arr.length > BUCKET_CAP ? arr.slice(0, BUCKET_CAP) : arr;
-            }
-            return out;
-        };
-
-        const byPackage = finalizeBucketMap(byPackageSets);
-        const bySupertype = finalizeBucketMap(bySupertypeSets);
-        const byAbstractUnderlying = finalizeBucketMap(byAbstractUnderlyingSets);
-        const byTypedefAlias = finalizeBucketMap(byTypedefAliasSets);
-
-        // rag-graph-supertype-extraction-fix + rag-graph-abstract-typedef-edges:
-        // one-shot diagnostic so a post-reindex run surfaces extraction
-        // quality without manual JSON inspection. Quiet unless
-        // DEBUG_COMPARISON_BRIDGE=1.
-        if (this.getComparisonBridgeDebug()) {
-            const supKeys = Object.keys(bySupertype);
-            const supSample = supKeys.slice(0, 5).map((k) => `${k} → ${bySupertype[k].length} impls`);
-            console.log(`[graph-side-index] supertype edges: ${supKeys.length} keys, sample: [${supSample.join(', ')}]`);
-            const absKeys = Object.keys(byAbstractUnderlying);
-            const absSample = absKeys.slice(0, 5).map((k) => `${k} → ${byAbstractUnderlying[k].length}`);
-            console.log(`[graph-side-index] abstract_underlying edges: ${absKeys.length} keys, sample: [${absSample.join(', ')}]`);
-            const tdKeys = Object.keys(byTypedefAlias);
-            const tdSample = tdKeys.slice(0, 5).map((k) => `${k} → ${byTypedefAlias[k].length}`);
-            console.log(`[graph-side-index] typedef_alias edges: ${tdKeys.length} keys, sample: [${tdSample.join(', ')}]`);
-        }
-
-        const sidePath = path.join(codebasePath, '.symbols-graph.json');
-        const payload = {
-            version: 'v3-3',
-            generatedAt: new Date().toISOString(),
-            by_symbol: bySymbol,
-            by_package: byPackage,
-            by_supertype: bySupertype,
-            by_abstract_underlying: byAbstractUnderlying,
-            by_typedef_alias: byTypedefAlias,
-        };
-
-        try {
-            await fs.promises.writeFile(sidePath, JSON.stringify(payload, null, 2), 'utf-8');
-            const symbolCount = Object.keys(bySymbol).length;
-            const pkgCount = Object.keys(byPackage).length;
-            const supCount = Object.keys(bySupertype).length;
-            const absCount = Object.keys(byAbstractUnderlying).length;
-            const tdCount = Object.keys(byTypedefAlias).length;
-            console.log(`[Context] 🕸️  Wrote graph side-index v3-3 (${symbolCount} symbols, ${pkgCount} packages, ${supCount} supertypes, ${absCount} abstract_underlying, ${tdCount} typedef_alias) → ${sidePath}`);
-        } catch (err) {
-            console.warn(`[Context] ⚠️ Failed to persist graph side-index: ${err}`);
-        }
-    }
-
-    /**
-     * Load (and cache) the symbol vocabulary written by a prior indexCodebase
-     * run. Returns null if the file does not exist or fails to parse — callers
-     * fall back to unfiltered candidate extraction.
-     */
-    async loadSymbolVocabulary(codebasePath: string): Promise<ReadonlySet<string> | null> {
-        // index-versions: keyed by the RESOLVED read path, like the graph cache, so a
-        // swapped SYMBOL_VOCAB_FILE loads the new version's vocabulary.
-        const vocabPath = this.getSymbolVocabReadPath(codebasePath);
-        if (this.symbolVocabCache.has(vocabPath)) {
-            return this.symbolVocabCache.get(vocabPath) ?? null;
-        }
-        try {
-            const raw = await fs.promises.readFile(vocabPath, 'utf-8');
-            const parsed = JSON.parse(raw);
-            const list: unknown = parsed?.symbols;
-            if (!Array.isArray(list)) {
-                this.symbolVocabCache.set(vocabPath, null);
-                return null;
-            }
-            const set = new Set<string>(list.filter((s): s is string => typeof s === 'string' && s.length > 0));
-            this.symbolVocabCache.set(vocabPath, set);
-            // name-declarations-and-refresh-the-vocabulary: the date and the
-            // provenance, not only the count. Every reference edge a build writes
-            // is filtered through this file, so a build that does not say WHICH
-            // vocabulary it used cannot be read afterwards — the served index was
-            // built through a vocabulary four index generations old and nothing in
-            // its log said so.
-            const stamp = typeof parsed?.generatedAt === 'string' ? parsed.generatedAt : 'undated';
-            const from = typeof parsed?.derived_from === 'string' ? parsed.derived_from : 'unstated provenance';
-            console.log(`[Context] 📚 Loaded symbol vocabulary (${set.size} symbols, generated ${stamp}, ${from}) from ${vocabPath}`);
-            return set;
-        } catch {
-            this.symbolVocabCache.set(vocabPath, null);
-            return null;
-        }
-    }
-
-    /**
      * Check if index exists for codebase
      *
-     * Asks the WHOLE address (#152): in split mode a codebase's index is the
-     * prose and the code collection, and an all-prose corpus has an empty or
-     * absent code side. Asking only `getCollectionName` (the code name by
-     * convention) answered "not indexed" for a codebase whose prose collection
-     * held every row — and the MCP server's recovery, gated on this answer,
-     * never ran.
+     * Asks every collection of the address (#152): `collectionsOf`.
      *
      * @param codebasePath Codebase path to check
      * @returns Whether index exists
@@ -4157,10 +2349,8 @@ export class Context {
 
         progressCallback?.({ phase: 'Checking existing index...', current: 0, total: 100, percentage: 0 });
 
-        // Clearing removes the WHOLE address (#152): dropping only the code side
-        // left the prose collection alive, and with an address-wide `hasIndex`
-        // the next search recovered the snapshot entry from those surviving rows
-        // — a cleared codebase resurrecting itself.
+        // Clearing removes the WHOLE address (#152), so a cleared codebase cannot
+        // resurrect itself from surviving rows.
         const names = this.collectionsOf(codebasePath);
 
         progressCallback?.({ phase: 'Removing index data...', current: 50, total: 100, percentage: 50 });
@@ -4247,85 +2437,46 @@ export class Context {
         const isHybrid = this.getIsHybrid();
         const collectionType = isHybrid === true ? 'hybrid vector' : 'vector';
         console.log(`[Context] 🔧 Preparing ${collectionType} collection for codebase: ${codebasePath}${forceReindex ? ' (FORCE REINDEX)' : ''}`);
-        const addr = this.getCollectionAddress(codebasePath);
-        // code-collection-split: in split mode we materialize both prose and
-        // code collections with identical schema. In legacy mode the loop
-        // runs exactly once over `addr.legacy` — byte-stable behavior.
-        let targets: Array<{ name: string; label: 'prose' | 'code' | 'legacy' }> = addr.isSplit
-            ? [{ name: addr.prose, label: 'prose' }, { name: addr.code, label: 'code' }]
-            : [{ name: addr.legacy, label: 'legacy' }];
-        // prose-embedding-swap: restrict to the requested pool(s) so a
-        // prose-only reindex never creates/drops the code collection.
-        const poolFilter = this.reindexPoolFilter();
-        if (addr.isSplit && poolFilter) {
-            targets = targets.filter((t) => (t.label === 'prose' || t.label === 'code') ? poolFilter.has(t.label) : true);
-            console.log(`[Context] 🎯 REINDEX_POOLS filter active → preparing only: ${targets.map((t) => t.label).join(', ')}`);
-        }
-        if (addr.isSplit) {
-            console.log(`[Context] 🪓 SPLIT_COLLECTIONS=true → preparing collections: ${targets.map((t) => `${t.name} (${t.label})`).join(' + ')}`);
-        }
-
-        // prose-embedding-swap: detect dimension per embedder, not once
-        // globally — the prose collection MAY have a different dense dim than
-        // the code collection. Cache per provider so we don't re-probe.
-        const dimCache = new Map<Embedding, number>();
-        const detectDimFor = async (emb: Embedding): Promise<number> => {
-            const cached = dimCache.get(emb);
-            if (cached !== undefined) return cached;
-            console.log(`[Context] 🔍 Detecting embedding dimension for ${emb.getProvider()} provider...`);
-            const d = await emb.detectDimension();
-            console.log(`[Context] 📏 Detected dimension: ${d} for ${emb.getProvider()}`);
-            dimCache.set(emb, d);
-            return d;
-        };
-
+        const collectionName = this.getCollectionName(codebasePath);
         const headerMode = this.getChunkContextHeaderMode();
-        for (const { name: collectionName, label } of targets) {
-            const collectionExists = await this.vectorDatabase.hasCollection(collectionName);
+        const collectionExists = await this.vectorDatabase.hasCollection(collectionName);
 
-            if (collectionExists && !forceReindex) {
-                await this.assertCollectionHeaderMode(collectionName, headerMode);
-                console.log(`📋 Collection ${collectionName} (${label}) already exists, skipping creation`);
-                continue;
-            }
-
-            if (collectionExists && forceReindex) {
-                console.log(`[Context] 🗑️  Dropping existing collection ${collectionName} (${label}) for force reindex...`);
-                await this.vectorDatabase.dropCollection(collectionName);
-                console.log(`[Context] ✅ Collection ${collectionName} dropped successfully`);
-            }
-
-            // The prose collection uses the prose embedder (when distinct);
-            // code/legacy collections use the code embedder.
-            const collectionEmbedding = (addr.isSplit && label === 'prose')
-                ? this.embeddingForPool('prose')
-                : this.embedding;
-            const dimension = await detectDimFor(collectionEmbedding);
-
-            // Per-collection dense-model/dim metadata for query-side routing
-            // (prose-embedding-swap task 2.4). Only added in split mode so the
-            // legacy single-collection description stays byte-stable.
-            const denseModelLabel = (collectionEmbedding as any).getModel?.() ?? collectionEmbedding.getProvider();
-            // pilot-chunk-context-headers: the header mode is appended only
-            // when it is not `off`, so an `off` description is unchanged.
-            const description = describeWithHeaderMode(addr.isSplit
-                ? `codebasePath:${codebasePath};dense_model:${denseModelLabel};dense_dim:${dimension}`
-                : `codebasePath:${codebasePath}`, headerMode);
-
-            if (isHybrid === true) {
-                const enableLearnedSparse = this.embedding.hasSparse();
-                await this.vectorDatabase.createHybridCollection(
-                    collectionName,
-                    dimension,
-                    description,
-                    headerMode === 'off' ? { enableLearnedSparse } : { enableLearnedSparse, indexText: true },
-                );
-            } else {
-                await this.vectorDatabase.createCollection(collectionName, dimension, description);
-            }
-
-            console.log(`[Context] ✅ Collection ${collectionName} (${label}) created successfully (dimension: ${dimension})`);
+        if (collectionExists && !forceReindex) {
+            await this.assertCollectionHeaderMode(collectionName, headerMode);
+            console.log(`📋 Collection ${collectionName} already exists, skipping creation`);
+            return;
         }
+
+        if (collectionExists && forceReindex) {
+            console.log(`[Context] 🗑️  Dropping existing collection ${collectionName} for force reindex...`);
+            await this.vectorDatabase.dropCollection(collectionName);
+            console.log(`[Context] ✅ Collection ${collectionName} dropped successfully`);
+        }
+
+        console.log(`[Context] 🔍 Detecting embedding dimension for ${this.embedding.getProvider()} provider...`);
+        const dimension = await this.embedding.detectDimension();
+        console.log(`[Context] 📏 Detected dimension: ${dimension} for ${this.embedding.getProvider()}`);
+
+        // The dense model and its dimension are recorded on the collection (as the
+        // split layout's prose collection recorded them), so a version states what
+        // it was embedded with. pilot-chunk-context-headers: the header mode is
+        // appended only when it is not `off`.
+        const denseModelLabel = (this.embedding as any).getModel?.() ?? this.embedding.getProvider();
+        const description = describeWithHeaderMode(`codebasePath:${codebasePath};dense_model:${denseModelLabel};dense_dim:${dimension}`, headerMode);
+
+        if (isHybrid === true) {
+            const enableLearnedSparse = this.embedding.hasSparse();
+            await this.vectorDatabase.createHybridCollection(
+                collectionName,
+                dimension,
+                description,
+                headerMode === 'off' ? { enableLearnedSparse } : { enableLearnedSparse, indexText: true },
+            );
+        } else {
+            await this.vectorDatabase.createCollection(collectionName, dimension, description);
+        }
+
+        console.log(`[Context] ✅ Collection ${collectionName} created successfully (dimension: ${dimension})`);
     }
 
     /**
@@ -4494,12 +2645,16 @@ export class Context {
 
     /**
      * The chunks one file is indexed as, or null for a file that is skipped
-     * (non-class-reference XML). Shared by the indexing loop and the
+     * (a code file, a notebook, non-class-reference XML). Shared by the indexing loop and the
      * `generated` build's chunk-set check, so both see the same chunks.
      */
     private async splitFileForIndex(filePath: string, splitter: Splitter, maxBytes: number, logOversized: boolean): Promise<{ content: string; chunks: CodeChunk[] } | null> {
-        let content = await fs.promises.readFile(filePath, 'utf-8');
         let language = this.getLanguageFromExtension(path.extname(filePath));
+        // remove-code-from-the-index (D2): only prose is chunked. A code file (or a notebook,
+        // or any other walked extension) is in the snapshot, for the symbol table, and yields
+        // no chunk; it is not even read.
+        if (!PROSE_LANGUAGES.has(language)) return null;
+        let content = await fs.promises.readFile(filePath, 'utf-8');
 
         // Class-reference XML (Godot's `doc/classes/*.xml`) carries the
         // API prose and the GDScript/C# examples that exist nowhere in
@@ -4623,123 +2778,25 @@ export class Context {
     private async processChunkBatch(chunks: CodeChunk[], codebasePath: string): Promise<number> {
         const isHybrid = this.getIsHybrid();
 
-        // prose-embedding-swap: REINDEX_POOLS filter — drop chunks whose target
-        // pool is excluded so a prose-only reindex never embeds or upserts
-        // code-side chunks (the code collection stays exactly as the baseline
-        // left it). No-op when the filter is unset.
-        const poolFilter = this.reindexPoolFilter();
-        if (poolFilter) {
-            const addrF = this.getCollectionAddress(codebasePath);
-            if (addrF.isSplit) {
-                chunks = chunks.filter((c) => {
-                    const target = this.resolveChunkCollection((c.metadata as any).content_type, addrF);
-                    const label: 'prose' | 'code' = target === addrF.prose ? 'prose' : 'code';
-                    return poolFilter.has(label);
-                });
-                if (chunks.length === 0) return 0;
+        // remove-code-from-the-index (D2): the collection holds prose only. A chunk of any
+        // other type reaching the insert is refused, not written beside the prose.
+        for (const chunk of chunks) {
+            const ct = (chunk.metadata as any).content_type as string | undefined;
+            if (!ct || !PROSE_CONTENT_TYPES.has(ct)) {
+                throw new Error(`[Context] refusing to insert a ${ct ?? 'untyped'} chunk of ${chunk.metadata.filePath}: the index holds prose only (doc, code_example)`);
             }
         }
 
-        // Phase 3: harvest symbol names into the vocabulary collector.
-        if (this.indexedSymbols) {
-            for (const chunk of chunks) {
-                const sym = (chunk.metadata as any).symbol_name;
-                const parent = (chunk.metadata as any).parent_symbol;
-                if (typeof sym === 'string' && sym.length > 0) this.indexedSymbols.add(sym);
-                if (typeof parent === 'string' && parent.length > 0) this.indexedSymbols.add(parent);
-            }
-        }
-
-        // Generate embedding vectors.
-        // prose-embedding-swap: in split mode with a distinct prose embedder,
-        // embed prose chunks (doc/code_example) through the prose model and
-        // code chunks (code/docstring) through the code model. Both embedders
-        // share the learned-sparse sidecar, so every chunk still carries the
-        // learned-sparse lexical_weights for the sparse channel. Default path (no distinct
-        // prose embedder) runs a single embedBatch — byte-identical to v6.
-        const batchAddr = this.getCollectionAddress(codebasePath);
         // pilot-chunk-context-headers: with a header mode the channels embed
         // header + content; `off` embeds exactly the chunk text, as before.
         const headerMode = this.getChunkContextHeaderMode();
-        const headerTexts = headerMode === 'off' ? null : chunks.map((chunk) => {
-            const ct = (chunk.metadata as any).content_type as string | undefined;
-            const pool: 'code' | 'prose' = batchAddr.isSplit && this.resolveChunkCollection(ct, batchAddr) === batchAddr.prose ? 'prose' : 'code';
-            const maxTokens = (this.embeddingForPool(pool) as any).maxTokens;
-            return this.indexTextFor(chunk, codebasePath, headerMode, typeof maxTokens === 'number' ? maxTokens * 4 : Infinity);
-        });
+        const maxTokens = (this.embedding as any).maxTokens;
+        const headerTexts = headerMode === 'off' ? null : chunks.map((chunk) =>
+            this.indexTextFor(chunk, codebasePath, headerMode, typeof maxTokens === 'number' ? maxTokens * 4 : Infinity));
         const chunkContents = headerTexts ? headerTexts.map((t) => t.embed) : chunks.map(chunk => chunk.content);
-        let embeddings: EmbeddingVector[];
-        if (batchAddr.isSplit && this.hasDistinctProseEmbedding()) {
-            const proseIdx: number[] = [];
-            const codeIdx: number[] = [];
-            for (let i = 0; i < chunks.length; i++) {
-                const ct = (chunks[i].metadata as any).content_type as string | undefined;
-                if (this.resolveChunkCollection(ct, batchAddr) === batchAddr.prose) proseIdx.push(i);
-                else codeIdx.push(i);
-            }
-            embeddings = new Array<EmbeddingVector>(chunks.length);
-            const [proseEmb, codeEmb] = await Promise.all([
-                proseIdx.length > 0
-                    ? this.embeddingForPool('prose').embedBatch(proseIdx.map(i => chunkContents[i]))
-                    : Promise.resolve([] as EmbeddingVector[]),
-                codeIdx.length > 0
-                    ? this.embedding.embedBatch(codeIdx.map(i => chunkContents[i]))
-                    : Promise.resolve([] as EmbeddingVector[]),
-            ]);
-            proseIdx.forEach((origIdx, k) => { embeddings[origIdx] = proseEmb[k]; });
-            codeIdx.forEach((origIdx, k) => { embeddings[origIdx] = codeEmb[k]; });
-            console.log(`[Context] 🧬 Split-embed batch: ${proseIdx.length} prose (${this.embeddingForPool('prose').getProvider()}) + ${codeIdx.length} code (${this.embeddingForPool('code').getProvider()})`);
-        } else {
-            embeddings = await this.embedding.embedBatch(chunkContents);
-        }
+        const embeddings: EmbeddingVector[] = await this.embedding.embedBatch(chunkContents);
 
-        // rag-graph-layer Phase 2: accumulator entries are recorded inside
-        // the per-chunk map below — each chunk_id gets paired with the
-        // raw mentioned_symbols (chunk.metadata, before JSON-encoding) so
-        // the side-builder doesn't have to parse the Milvus schema string.
-        const recordToGraph = (
-            chunkId: string,
-            chunk: CodeChunk,
-        ): void => {
-            if (!this.graphAccumulator) return;
-            const meta = chunk.metadata as any;
-            this.graphAccumulator.add({
-                chunkId,
-                relativePath: path.relative(codebasePath, meta.filePath || ''),
-                contentType: meta.content_type,
-                symbolName: meta.symbol_name,
-                mentionedSymbols: Array.isArray(meta.mentioned_symbols)
-                    ? meta.mentioned_symbols.slice()
-                    : undefined,
-                // rag-graph-comparison-bridge v3-2: capture parent/extends/implements
-                // so `by_package` (via qualified_name) and `by_supertype` can be
-                // built deterministically in persistGraphSideIndex.
-                parentSymbol: typeof meta.parent_symbol === 'string' && meta.parent_symbol.length > 0
-                    ? meta.parent_symbol
-                    : undefined,
-                extendsName: typeof meta.extends === 'string' && meta.extends.length > 0
-                    ? meta.extends
-                    : undefined,
-                implementsList: Array.isArray(meta.implements) && meta.implements.length > 0
-                    ? meta.implements.slice()
-                    : undefined,
-                // rag-graph-abstract-typedef-edges v3-3: surface the relations
-                // emitted by ast-structural-extractor for Haxe abstracts /
-                // typedefs into the graph accumulator. Other languages produce
-                // no such fields, so the lookups silently return undefined.
-                abstractUnderlying: Array.isArray(meta.abstract_underlying) && meta.abstract_underlying.length > 0
-                    ? meta.abstract_underlying.slice()
-                    : undefined,
-                typedefAlias: typeof meta.typedef_alias === 'string' && meta.typedef_alias.length > 0
-                    ? meta.typedef_alias
-                    : undefined,
-            });
-        };
-
-        // code-collection-split: resolve once per batch so we can route each
-        // chunk to its target collection by content_type. In legacy mode
-        // addr.isSplit=false and the loop collapses to a single name.
-        const addr = this.getCollectionAddress(codebasePath);
+        const collectionName = this.getCollectionName(codebasePath);
 
         if (isHybrid === true) {
             // Create hybrid vector documents
@@ -4791,34 +2848,7 @@ export class Context {
                 };
             });
 
-            // rag-graph-layer Phase 2: register every successfully prepared
-            // chunk into the graph accumulator. Run before the actual
-            // insertHybrid so a network/RPC failure doesn't half-record.
-            for (let i = 0; i < documents.length; i++) {
-                recordToGraph(documents[i].id, chunks[i]);
-            }
-
-            // code-collection-split: partition by content_type and write to
-            // each target collection. Legacy path is a single bucket whose
-            // key equals addr.legacy (== addr.code == addr.prose).
-            if (addr.isSplit) {
-                const byCollection = new Map<string, VectorDocument[]>();
-                for (let i = 0; i < documents.length; i++) {
-                    const ct = (chunks[i].metadata as any).content_type as string | undefined;
-                    const target = this.resolveChunkCollection(ct, addr);
-                    const bucket = byCollection.get(target) ?? [];
-                    bucket.push(documents[i]);
-                    byCollection.set(target, bucket);
-                }
-                let dropped = 0;
-                for (const [target, bucket] of byCollection.entries()) {
-                    if (bucket.length === 0) continue;
-                    dropped += droppedCount(await this.vectorDatabase.insertHybrid(target, bucket));
-                }
-                return dropped;
-            } else {
-                return droppedCount(await this.vectorDatabase.insertHybrid(addr.legacy, documents));
-            }
+            return droppedCount(await this.vectorDatabase.insertHybrid(collectionName, documents));
         } else {
             // Create regular vector documents
             const documents: VectorDocument[] = chunks.map((chunk, index) => {
@@ -4862,30 +2892,7 @@ export class Context {
                 };
             });
 
-            for (let i = 0; i < documents.length; i++) {
-                recordToGraph(documents[i].id, chunks[i]);
-            }
-
-            // code-collection-split: same partitioning as the hybrid path.
-            // Non-hybrid mode is rare in production but kept consistent.
-            if (addr.isSplit) {
-                const byCollection = new Map<string, VectorDocument[]>();
-                for (let i = 0; i < documents.length; i++) {
-                    const ct = (chunks[i].metadata as any).content_type as string | undefined;
-                    const target = this.resolveChunkCollection(ct, addr);
-                    const bucket = byCollection.get(target) ?? [];
-                    bucket.push(documents[i]);
-                    byCollection.set(target, bucket);
-                }
-                let dropped = 0;
-                for (const [target, bucket] of byCollection.entries()) {
-                    if (bucket.length === 0) continue;
-                    dropped += droppedCount(await this.vectorDatabase.insert(target, bucket));
-                }
-                return dropped;
-            } else {
-                return droppedCount(await this.vectorDatabase.insert(addr.legacy, documents));
-            }
+            return droppedCount(await this.vectorDatabase.insert(collectionName, documents));
         }
     }
 

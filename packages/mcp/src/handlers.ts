@@ -1,7 +1,6 @@
 import * as fs from "fs";
 import * as path from "path";
 import { createRequire } from "module";
-import { fileURLToPath } from "url";
 import { Context, COLLECTION_LIMIT_MESSAGE, FileSynchronizer } from "@zilliz/claude-context-core";
 import { SnapshotManager } from "./snapshot.js";
 import type { CodebaseIndexOptions, RequestSplitterType } from "./config.js";
@@ -13,8 +12,6 @@ import {
     clampLimit,
     formatExpansion,
 } from "./prose-graph-neighbours.js";
-import { formatReferences } from "./find-references-tool.js";
-import type { ReferenceRelation } from "@zilliz/claude-context-core";
 import {
     isUsageLogEnabled,
     newRequestId,
@@ -43,8 +40,7 @@ const searchShared: any = localRequire("../../../../../infra/lib/search-shared.j
 const servingRoot: any = localRequire("../../../../../infra/lib/serving-root.js");
 // retrieval-confidence-band: map a reranker relevance score (cross-encoder
 // sigmoid, saturates toward 1.0) onto a coarse low|medium|high band so any
-// caller of search_code can tell when a descriptive query under-performed and
-// should seed a symbol-based second hop or fall back to Serena. The thresholds
+// caller of search_code can tell when a descriptive query under-performed. The thresholds
 // are a HEURISTIC — a relative within-query signal, NOT a calibrated quality
 // probability — and are env-overridable. Graceful: a missing/non-finite score
 // (legacy chunks or a disabled reranker stage) yields null so the band is
@@ -59,14 +55,14 @@ function confidenceBand(score: unknown): "low" | "medium" | "high" | null {
     return "high";
 }
 
-// descriptive-queries-are-asked-as-questions: the line every band prints is unchanged; a
-// `low` page adds, in order, what to try — the cross-encoder scores a list of descriptive
-// words near zero even against the passage that answers it, so the form of the query comes
-// before the symbol-seeded re-query, and "not covered" comes last.
+// descriptive-queries-are-asked-as-questions: a `low` page adds, in order, what to try — the cross-encoder
+// scores a list of descriptive words near zero even against the passage that answers it, so the form of the
+// query comes first. remove-code-from-the-index: code is not in this index, so a code question goes to the
+// code-locator agent or find_symbol, and "not covered" comes last.
 export function confidenceLine(band: "low" | "medium" | "high", topScore: string): string {
-    const line = `\nRetrieval confidence: ${band} (top ${topScore}) — heuristic within-query signal; low ⇒ descriptive query under-performed, seed a symbol-based re-query or fall to Serena.`;
+    const line = `\nRetrieval confidence: ${band} (top ${topScore}) — heuristic within-query signal.`;
     if (band !== "low") return line;
-    return `${line} In order: (1) if the query was a list of descriptive words, re-ask it as ONE full-sentence question about ONE thing; (2) for a code question, make one re-query from exact identifiers (the Candidate symbols below); (3) only if both stay low, treat this scope as probably not covering it.`;
+    return `${line} In order: (1) if the query was a list of descriptive words, re-ask it as ONE full-sentence question about ONE thing; (2) for a code question, locate the code with the code-locator agent or find_symbol — code is not in this index; (3) only if the re-asked question stays low, treat this scope as probably not covering it.`;
 }
 
 export class ToolHandlers {
@@ -1058,33 +1054,15 @@ export class ToolHandlers {
             if (searchCodebasePath !== absolutePath && !usingGeneration) {
                 resultMessage += `\nRequested path '${absolutePath}' is covered by indexed codebase '${searchCodebasePath}'.`;
             }
-            // confidence-gated-second-hop: surface a single subquery-level
-            // confidence band from the top reranker score so any caller (not
-            // just the assembler) knows when the whole result set is weak. A
-            // `low` band means even the best hit is poorly relevant — the
-            // descriptive query under-performed; seed a symbol-based re-query
-            // (use the Candidate symbols below) or fall to Serena. Heuristic,
-            // relative within-query signal — not a calibrated probability.
-            // Omitted (byte-compatible) when no reranker score is available.
+            // confidence-gated-second-hop: one subquery-level band from the top reranker score, so any caller
+            // knows when the whole result set is weak. Heuristic, relative within-query signal — not a
+            // calibrated probability. Omitted (byte-compatible) when no reranker score is available.
             const topBand = confidenceBand((searchResults[0] as any)?.score);
             if (topBand) {
                 const topScore = ((searchResults[0] as any).score as number).toFixed(3);
                 resultMessage += confidenceLine(topBand, topScore);
             }
             resultMessage += `\n\n${formattedResults}`;
-
-            // Phase 3: surface candidate symbols extracted from the result
-            // pool so the agent can hand them to Serena's find_symbol for
-            // full-definition lookup (see local-rag SKILL.md).
-            const candidateSymbols = (searchResults[0] as any)?.candidateSymbols;
-            if (Array.isArray(candidateSymbols) && candidateSymbols.length > 0) {
-                // Dual-purpose: Serena `find_symbol` enrichment AND seed terms for
-                // a confidence-gated symbol-seeded re-query when the band above is
-                // `low` (descriptive query under-performed; these identifiers came
-                // from the weak first result set and bridge to an identifier-rich
-                // second hop).
-                resultMessage += `\n\nCandidate symbols (top ${candidateSymbols.length}, for Serena \`find_symbol\` enrichment or as seed terms for a symbol-seeded re-query): ${candidateSymbols.join(', ')}`;
-            }
 
             if (isIndexing) {
                 resultMessage += `\n\n💡 **Tip**: This codebase is still being indexed. More results may become available as indexing progresses.`;
@@ -1147,7 +1125,6 @@ export class ToolHandlers {
                     confidence: topBand
                         ? { band: topBand, top_score: ((searchResults[0] as any).score as number).toFixed(3), line: confidenceLine(topBand, ((searchResults[0] as any).score as number).toFixed(3)).trim() }
                         : null,
-                    candidateSymbols: Array.isArray((searchResults[0] as any)?.candidateSymbols) ? (searchResults[0] as any).candidateSymbols : [],
                     requestId,
                 })
             };
@@ -1683,14 +1660,10 @@ export class ToolHandlers {
                 };
             }
 
-            const addr = this.context.getCollectionAddress(absRoot);
             const vdb = this.context.getVectorDatabase();
 
-            // Collections to count against, deduped by name (in non-split mode
-            // prose === code === legacy → a single "chunks" column).
-            const wanted = addr.isSplit
-                ? [{ label: 'code', name: addr.code }, { label: 'doc', name: addr.prose }]
-                : [{ label: 'chunks', name: addr.legacy }];
+            // remove-code-from-the-index: one prose collection to count against.
+            const wanted = [{ label: 'doc', name: this.context.getCollectionName(absRoot) }];
             const cols: { label: string; name: string }[] = [];
             for (const c of wanted) {
                 if (cols.some(x => x.name === c.name)) continue;
@@ -1813,150 +1786,4 @@ export class ToolHandlers {
         }
     }
 
-    /**
-     * find-references-as-a-tool: "what mentions / extends / implements X",
-     * answered from the served index's own scalar fields. Read-only, no
-     * ranking, no model call. Registration is gated by FIND_REFERENCES_TOOL
-     * (default off) in index.ts; this handler is the same code either way.
-     */
-    public async handleFindReferences(args: any) {
-        const { path: codebasePath, symbol, relations, categories, limit } = args ?? {};
-
-        if (typeof symbol !== "string" || symbol.trim().length === 0) {
-            return {
-                content: [{ type: "text", text: "Error: find_references requires a non-empty `symbol` — the exact declared name, not a question." }],
-                isError: true
-            };
-        }
-        // `%` is a Milvus `like` wildcard and nothing escapes it, so `Nod%`
-        // would prefilter `Node`, `NodePath`, `Node2D` … The exact post-check in
-        // findReferences() would then drop every one of them and the answer
-        // would be a confident, expensive "no such edge". No declared symbol
-        // contains one; say so instead.
-        if (symbol.includes('%')) {
-            return {
-                content: [{ type: "text", text: "Error: `symbol` must be a declared name, and `%` is a wildcard in the index filter, not a character in a name. Pass the exact symbol." }],
-                isError: true
-            };
-        }
-
-        try {
-            await this.syncIndexedCodebasesFromCloud();
-
-            const effectivePath = (typeof codebasePath === 'string' && codebasePath.trim().length > 0)
-                ? codebasePath
-                : resolveKnowledgeRoot();
-            if (!effectivePath) {
-                return {
-                    content: [{ type: "text", text: `Error: no 'path' was provided and the knowledge root could not be resolved. Set LOCAL_RAG_KNOWLEDGE_ROOT, add local-rag.config.json, or pass an absolute path.` }],
-                    isError: true
-                };
-            }
-            const absolutePath = ensureAbsolutePath(effectivePath);
-            if (!fs.existsSync(absolutePath)) {
-                return {
-                    content: [{ type: "text", text: `Error: Path '${absolutePath}' does not exist. Original input: '${effectivePath}'` }],
-                    isError: true
-                };
-            }
-            if (!fs.statSync(absolutePath).isDirectory()) {
-                return {
-                    content: [{ type: "text", text: `Error: Path '${absolutePath}' is not a directory` }],
-                    isError: true
-                };
-            }
-
-            // The SAME collection search_code would query: the active
-            // generation remap first (its path hash names the collection), then
-            // the snapshot's indexed root. A tool that answered from a
-            // different collection than the one being served would be
-            // measuring something nobody is using.
-            const knowledgeRootPath = resolveKnowledgeRoot();
-            const mapped = knowledgeRootPath
-                ? servingRoot.mapPathIntoServingRoot(knowledgeRootPath, absolutePath)
-                : null;
-            const usingGeneration = !!mapped && !!mapped.generation;
-            const searchRoot = mapped ? mapped.servingRoot : absolutePath;
-            const indexedCodebasePath = this.snapshotManager.findIndexedCodebasePath(absolutePath);
-            const indexingCodebasePath = this.snapshotManager.findIndexingCodebasePath(absolutePath);
-            const matchedCodebase = [indexedCodebasePath, indexingCodebasePath]
-                .filter((codebase): codebase is string => codebase !== undefined)
-                .sort((a, b) => b.length - a.length)[0];
-            const searchCodebasePath = usingGeneration ? searchRoot : (matchedCodebase || searchRoot);
-
-            // Without this, an unindexed path answers "No index edges for X"
-            // where search_code answers "not indexed" — the tool would be
-            // making a claim about an index that is not there.
-            if (matchedCodebase === undefined && !(await this.context.hasIndex(searchRoot))) {
-                return {
-                    content: [{ type: "text", text: `Error: Codebase '${absolutePath}' is not indexed. Please index it first using the index_codebase tool.` }],
-                    isError: true
-                };
-            }
-
-            // Category scope: the same shared cleaner/builder search_code uses
-            // (infra/lib/search-shared.js), so one spelling of a category name
-            // works on both surfaces.
-            let scopeFilter: string | undefined = undefined;
-            let scopedCategories: string[] | undefined = undefined;
-            if (Array.isArray(categories) && categories.length > 0) {
-                const { cleaned, invalid } = searchShared.cleanCategories(categories);
-                if (invalid.length > 0) {
-                    return {
-                        content: [{ type: 'text', text: `Error: Invalid category names in categories: ${JSON.stringify(invalid)}. Use plain directory names from list_categories (letters, digits, '.', '_', '-', '/').` }],
-                        isError: true
-                    };
-                }
-                if (cleaned.length > 0) {
-                    scopedCategories = cleaned;
-                    scopeFilter = searchShared.categoryExprFor(cleaned);
-                }
-            }
-
-            // An unknown relation is an ERROR, not a silent widening to all
-            // three: `calls` is the vocabulary of our own evaluation set
-            // (`structural_kind: "callers"`), so it is exactly the value an
-            // agent would try, and answering it with everything would look
-            // like the tool understood.
-            const validRelations: ReferenceRelation[] = ['mentions', 'extends', 'implements'];
-            let askedRelations: ReferenceRelation[] | undefined = undefined;
-            if (Array.isArray(relations) && relations.length > 0) {
-                const invalidRelations = relations.filter((r: any) => !validRelations.includes(r));
-                if (invalidRelations.length > 0) {
-                    return {
-                        content: [{ type: 'text', text: `Error: unknown relations ${JSON.stringify(invalidRelations)}. The index records ${validRelations.join(', ')} — there is no \`calls\` edge on this build.` }],
-                        isError: true
-                    };
-                }
-                askedRelations = relations as ReferenceRelation[];
-            }
-
-            const answer = await this.context.findReferences(searchCodebasePath, {
-                symbol: symbol.trim(),
-                relations: askedRelations,
-                scopeFilter,
-                limit: typeof limit === 'number' ? limit : undefined,
-            });
-
-            // A query that threw makes the answer a non-answer, and the client
-            // has to be able to see that without reading the prose.
-            const anyFailed = answer.groups.some((g) => g.failed);
-            return {
-                content: [{ type: "text", text: formatReferences(answer, scopedCategories) }],
-                ...(anyFailed ? { isError: true } : {}),
-                structuredContent: {
-                    symbol: answer.symbol,
-                    bounded: answer.bounded,
-                    groups: answer.groups,
-                    limit: answer.limit,
-                    categories: scopedCategories || null,
-                },
-            };
-        } catch (error: any) {
-            return {
-                content: [{ type: "text", text: `Error in find_references: ${error?.message || String(error)}` }],
-                isError: true
-            };
-        }
-    }
 }

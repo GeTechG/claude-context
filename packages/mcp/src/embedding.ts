@@ -79,12 +79,21 @@ export function createEmbeddingInstance(config: ContextMcpConfig): OpenAIEmbeddi
         }
 
         case 'Infinity': {
-            const infinityUrl = config.infinityUrl || 'http://localhost:7997';
+            // remove-code-from-the-index (D3): the index is prose only and its one embedder is
+            // the prose dense model. Without PROSE_DENSE_MODEL the server would embed queries
+            // with whatever model the code collection used, so it refuses to start instead.
+            const model = (config.proseDenseModel || '').trim();
+            if (!model) {
+                console.error(`[EMBEDDING] ❌ PROSE_DENSE_MODEL is required for the Infinity provider`);
+                throw new Error('PROSE_DENSE_MODEL is required: the index is prose only and the prose dense model is its one embedder');
+            }
+            const denseUrl = config.proseInfinityUrl || config.infinityUrl || 'http://localhost:7997';
             const sparseUrl = config.infinitySparseUrl;
-            console.log(`[EMBEDDING] 🔧 Configuring Infinity with model: ${config.embeddingModel}, url: ${infinityUrl}, sparse: ${sparseUrl || 'disabled'}`);
+            console.log(`[EMBEDDING] 🔧 Configuring Infinity with prose model: ${model}, url: ${denseUrl}, dim: ${config.proseEmbeddingDim || 'auto'}, variant: ${config.proseEmbeddingModelVariant || '(none)'}, sparse: ${sparseUrl || 'disabled'}`);
             const infinityEmbedding = new InfinityEmbedding({
-                model: config.embeddingModel,
-                baseURL: infinityUrl,
+                model,
+                baseURL: denseUrl,
+                ...(config.proseEmbeddingDim && { dimension: config.proseEmbeddingDim }),
                 ...(sparseUrl && { sparseURL: sparseUrl }),
                 ...(config.infinitySparseModel && { sparseModel: config.infinitySparseModel }),
             });
@@ -96,35 +105,6 @@ export function createEmbeddingInstance(config: ContextMcpConfig): OpenAIEmbeddi
             console.error(`[EMBEDDING] ❌ Unsupported embedding provider: ${config.embeddingProvider}`);
             throw new Error(`Unsupported embedding provider: ${config.embeddingProvider}`);
     }
-}
-
-// prose-embedding-swap: build the optional second dense embedder for the
-// prose pool. Returns undefined (→ prose shares the code embedder) when the
-// provider is not Infinity, PROSE_DENSE_MODEL is unset/blank, or it equals
-// the code dense model. The prose embedder shares the same Infinity + sparse
-// sidecar URLs, so its /sparse call still returns bge-m3 lexical_weights.
-export function createProseEmbeddingInstance(config: ContextMcpConfig): InfinityEmbedding | undefined {
-    if (config.embeddingProvider !== 'Infinity') return undefined;
-    const proseModel = (config.proseDenseModel || '').trim();
-    if (!proseModel) return undefined;
-    if (proseModel === config.embeddingModel) {
-        console.log(`[EMBEDDING] PROSE_DENSE_MODEL === code model (${proseModel}) → prose shares the code embedder`);
-        return undefined;
-    }
-    // Dense goes to the prose sidecar (if PROSE_INFINITY_URL set), else the
-    // shared Infinity URL. Sparse always comes from the main bge-m3 sidecar.
-    const denseUrl = config.proseInfinityUrl || config.infinityUrl || 'http://localhost:7997';
-    const sparseUrl = config.infinitySparseUrl;
-    console.log(`[EMBEDDING] 🧬 Configuring distinct PROSE embedder: model=${proseModel}, denseURL=${denseUrl}, dim=${config.proseEmbeddingDim || 'auto'}, variant=${config.proseEmbeddingModelVariant || '(none)'}`);
-    return new InfinityEmbedding({
-        model: proseModel,
-        baseURL: denseUrl,
-        ...(config.proseEmbeddingDim && { dimension: config.proseEmbeddingDim }),
-        ...(sparseUrl && { sparseURL: sparseUrl }),
-        // Sparse stays bge-m3 — /sparse ignores model, but pass the explicit
-        // sparse model so logs/config are unambiguous.
-        ...(config.infinitySparseModel && { sparseModel: config.infinitySparseModel }),
-    });
 }
 
 export function logEmbeddingProviderInfo(config: ContextMcpConfig, embedding: OpenAIEmbedding | VoyageAIEmbedding | GeminiEmbedding | OllamaEmbedding | InfinityEmbedding): void {
@@ -149,7 +129,7 @@ export function logEmbeddingProviderInfo(config: ContextMcpConfig, embedding: Op
             console.log(`[EMBEDDING] Ollama configuration - Host: ${config.ollamaHost || 'http://127.0.0.1:11434'}, Model: ${config.embeddingModel}${config.ollamaDimension ? `, Dimension: ${config.ollamaDimension}` : ''}`);
             break;
         case 'Infinity':
-            console.log(`[EMBEDDING] Infinity configuration - URL: ${config.infinityUrl || 'http://localhost:7997'}, Model: ${config.embeddingModel}`);
+            console.log(`[EMBEDDING] Infinity configuration - URL: ${config.proseInfinityUrl || config.infinityUrl || 'http://localhost:7997'}, Model: ${config.embeddingModel}`);
             break;
     }
 }

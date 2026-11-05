@@ -1,5 +1,5 @@
 // extension-filter-holds-for-every-result: the caller's scope (categories /
-// extensions) reaches every row source, not only the code and doc pools.
+// extensions) reaches every row source: the doc pool and the id fetch.
 
 import { Context } from './context';
 import { Embedding, EmbeddingVector } from './embedding';
@@ -32,43 +32,33 @@ const createVectorDatabase = (): jest.Mocked<VectorDatabase> => ({
 });
 
 const SCOPE = `relativePath like "godot/%" and fileExtension in ['.xml']`;
-const SYMBOL = 'symbol_name == "Camera2D"';
 
 describe('the caller scope holds for every row source', () => {
     const run = async (scope: string | undefined) => {
         const vectorDatabase = createVectorDatabase();
         const ctx = new Context({ embedding: new TestEmbedding(), vectorDatabase }) as any;
-        jest.spyOn(ctx, 'buildSymbolPoolFilter').mockResolvedValue(SYMBOL);
-        const refs = jest.spyOn(ctx, 'runSymbolRefsPoolForSubject').mockResolvedValue([]);
-        await ctx.runSubjectHybridPipeline('Camera2D limit_smoothed', [], '/cb', 'col', scope, 5, 5);
-        const filters = vectorDatabase.hybridSearch.mock.calls.map((c: any[]) => c[2]?.filterExpr as string | undefined);
-        return { filters, refsScope: refs.mock.calls[0][4] };
+        await ctx.runSubjectHybridPipeline('Camera2D limit_smoothed', [], 'col', scope, 5, 5);
+        return vectorDatabase.hybridSearch.mock.calls.map((c: any[]) => c[2]?.filterExpr as string | undefined);
     };
 
-    it('symbol-routing and symbol-references pools receive the scope', async () => {
-        const { filters, refsScope } = await run(SCOPE);
-        expect(filters).toHaveLength(3);
-        for (const f of filters) expect(f).toContain(`(${SCOPE})`);
-        expect(filters).toContain(`(${SYMBOL}) and (${SCOPE})`);
-        expect(refsScope).toBe(SCOPE);
+    it('the doc pool, the only pool, receives the scope', async () => {
+        const filters = await run(SCOPE);
+        expect(filters).toEqual([`(${SCOPE})`]);
     });
 
-    it('no scope: the symbol pool keeps its own filter and the references pool gets none', async () => {
-        const { filters, refsScope } = await run(undefined);
-        expect(filters).toContain(SYMBOL);
-        for (const f of filters) expect(f ?? '').not.toContain('fileExtension');
-        expect(refsScope).toBeUndefined();
+    it('no scope: the doc pool runs unfiltered', async () => {
+        expect(await run(undefined)).toEqual([undefined]);
     });
 
-    it('an id fetch (graph expansion, comparison bridge) carries the scope', async () => {
+    it('an id fetch (prose-graph expansion) carries the scope', async () => {
         const vectorDatabase = createVectorDatabase();
         const ctx = new Context({ embedding: new TestEmbedding(), vectorDatabase }) as any;
-        await ctx.fetchChunksByIds('/cb', ['chunk_a'], 'code', SCOPE);
-        await ctx.fetchChunksByIds('/cb', ['chunk_a'], 'code');
+        await ctx.fetchChunksByIds('/cb', ['chunk_a'], SCOPE);
+        await ctx.fetchChunksByIds('/cb', ['chunk_a']);
         const [scoped, plain] = vectorDatabase.query.mock.calls.map((c: any[]) => c[1]);
         expect(scoped).toBe(`id in ["chunk_a"] and (${SCOPE})`);
         expect(plain).toBe('id in ["chunk_a"]');
-        await ctx.fetchChunksByIds('/cb', ['chunk_a'], 'code', '  ');
+        await ctx.fetchChunksByIds('/cb', ['chunk_a'], '  ');
         expect(vectorDatabase.query.mock.calls[2][1]).toBe('id in ["chunk_a"]');
     });
 });

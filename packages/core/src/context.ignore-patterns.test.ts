@@ -40,6 +40,7 @@ class TestSplitter implements Splitter {
                 endLine: 1,
                 language,
                 filePath,
+                content_type: 'doc',
             },
         }];
     }
@@ -148,13 +149,16 @@ describe('Context ignore pattern isolation', () => {
             codeSplitter: new TestSplitter(),
         });
 
+        // remove-code-from-the-index: a `.foo` file is walked (it lands in the file list the
+        // snapshot is built from) but not chunked, so the walk is what is asserted.
+        const walk = jest.spyOn(context as any, 'getCodeFiles');
         await context.indexCodebase(projectA, undefined, false, [], ['foo']);
-        expect(vectorDatabase.insert).toHaveBeenCalledTimes(1);
-        expect(vectorDatabase.insert.mock.calls[0][1][0].relativePath).toBe('a.foo');
-
-        vectorDatabase.insert.mockClear();
+        const walkedA = (await walk.mock.results[walk.mock.results.length - 1].value as string[]).map((f) => path.basename(f));
+        expect(walkedA).toEqual(['a.foo']);
 
         await context.indexCodebase(projectB);
+        const walkedB = (await walk.mock.results[walk.mock.results.length - 1].value as string[]);
+        expect(walkedB).toEqual([]);
         expect(vectorDatabase.insert).not.toHaveBeenCalled();
     });
 

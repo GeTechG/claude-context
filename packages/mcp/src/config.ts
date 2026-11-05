@@ -24,16 +24,13 @@ export interface ContextMcpConfig {
     // Phase 4: optional URL of the BGE-M3 learned-sparse sidecar (m3serve).
     infinitySparseUrl?: string;
     infinitySparseModel?: string;
-    // prose-embedding-swap: optional distinct dense model for the prose pool
-    // (hybrid_v6_prose_<hash>) under SPLIT_COLLECTIONS=true. Default
-    // BAAI/bge-m3 → prose shares the code embedder (byte-identical v6).
+    // remove-code-from-the-index (D3): with the Infinity provider the index has one
+    // embedder, the prose dense model. PROSE_DENSE_MODEL names it (required), and
+    // PROSE_INFINITY_URL its dense /embeddings sidecar (INFINITY_URL when unset);
+    // the learned-sparse channel still comes from infinitySparseUrl.
     proseDenseModel?: string;
     proseEmbeddingDim?: number;
     proseEmbeddingModelVariant?: string;
-    // Dense /embeddings URL for the prose pool. Defaults to infinityUrl when
-    // unset; set to the isolated prose-embed sidecar (e.g. :7998) when the
-    // prose model needs a different toolchain. Sparse still comes from
-    // infinitySparseUrl (main bge-m3 sidecar).
     proseInfinityUrl?: string;
     // Reranker configuration (Phase 2)
     rerankerProvider?: 'Infinity';
@@ -131,8 +128,10 @@ export function getEmbeddingModelForProvider(provider: string): string {
             return ollamaModel;
         }
         case 'Infinity': {
-            const infinityModel = envManager.get('INFINITY_DENSE_MODEL') || envManager.get('EMBEDDING_MODEL') || getDefaultModelForProvider(provider);
-            console.log(`[DEBUG] 🎯 Infinity model selection: INFINITY_DENSE_MODEL=${envManager.get('INFINITY_DENSE_MODEL') || 'NOT SET'}, EMBEDDING_MODEL=${envManager.get('EMBEDDING_MODEL') || 'NOT SET'}, selected=${infinityModel}`);
+            // remove-code-from-the-index (D3): the one embedder is the prose dense model;
+            // createEmbeddingInstance refuses to start without PROSE_DENSE_MODEL.
+            const infinityModel = (envManager.get('PROSE_DENSE_MODEL') || '').trim();
+            console.log(`[DEBUG] 🎯 Infinity model selection: PROSE_DENSE_MODEL=${infinityModel || 'NOT SET'}`);
             return infinityModel;
         }
         case 'OpenAI':
@@ -260,8 +259,8 @@ export function logConfigurationSummary(config: ContextMcpConfig): void {
             }
             break;
         case 'Infinity':
-            console.log(`[MCP]   Infinity URL: ${config.infinityUrl || 'http://localhost:7997'}`);
-            console.log(`[MCP]   Infinity Dense Model: ${config.embeddingModel}`);
+            console.log(`[MCP]   Infinity dense URL: ${config.proseInfinityUrl || config.infinityUrl || 'http://localhost:7997'}`);
+            console.log(`[MCP]   Infinity Dense Model (prose): ${config.embeddingModel}`);
             if (config.infinitySparseUrl) {
                 console.log(`[MCP]   Infinity Sparse URL: ${config.infinitySparseUrl}`);
                 console.log(`[MCP]   Infinity Sparse Model: ${config.infinitySparseModel || config.embeddingModel}`);
@@ -275,7 +274,7 @@ export function logConfigurationSummary(config: ContextMcpConfig): void {
         const url = config.rerankerUrl || config.infinityUrl || 'http://localhost:7997';
         console.log(`[MCP]   Reranker Provider: ${config.rerankerProvider} url=${url} model=${config.rerankerModel || '(default)'}`);
     } else {
-        console.log(`[MCP]   Reranker Provider: ❌ Not configured (Phase 0+ guarantee-slots active)`);
+        console.log(`[MCP]   Reranker Provider: ❌ Not configured (merged order is the final order)`);
     }
 
     console.log(`[MCP] 🔧 Initializing server components...`);
