@@ -1,5 +1,6 @@
-// code-navigation-by-symbol-table: two read-only tools over the served version's declaration table
-// (`<knowledge root>/.versions/<COLLECTION_VERSION>/symbol-table.jsonl`, built by the index apply). The table
+// code-navigation-by-symbol-table: read-only tools over the served version's declaration table
+// (`<knowledge root>/.versions/<COLLECTION_VERSION>/symbol-table.jsonl`, built by the index apply) and, since
+// syntactic-references-and-signatures, its relation table (`symbol-refs.jsonl`, same build). The table
 // logic is the shared, tested module in infra/lib/symbol-table.js; this file holds the switch, the tool
 // declarations and the call, so all three are unit-testable without a Milvus connection.
 
@@ -19,7 +20,7 @@ export function symbolTableToolsEnabled(env: Record<string, string | undefined> 
 
 export const FIND_SYMBOL_TOOL_SPEC = {
     name: "find_symbol",
-    description: `Find where a named declaration (class, function, method, field, enum, typedef, ...) is defined in the corpus's code. Returns \`path:start-end\`, kind and the enclosing declaration, one line per declaration. The names come from parsing the source files with tree-sitter: there is no type resolution, so overloads and same-named symbols in different libraries are all listed — narrow with \`kind\` or \`path_prefix\`. Read the lines it returns with your own file tools; to find where a symbol is USED, search the files (grep) for its name.`,
+    description: `Find where a named declaration (class, function, method, field, enum, typedef, ...) is defined in the corpus's code. Returns \`path:start-end\`, kind, the enclosing declaration and the declaration's first source line, one line per declaration. The names come from parsing the source files with tree-sitter: there is no type resolution, so overloads and same-named symbols in different libraries are all listed — narrow with \`kind\` or \`path_prefix\`. Read the lines it returns with your own file tools; to find where a symbol is called, constructed or extended, use find_references.`,
     inputSchema: {
         type: "object",
         properties: {
@@ -43,9 +44,24 @@ export const FILE_OUTLINE_TOOL_SPEC = {
     },
 };
 
+export const FIND_REFERENCES_TOOL_SPEC = {
+    name: "find_references",
+    description: `Find where a name is called (\`call\`), constructed (\`new\`) or used as a base type in an extends / implements / base list (\`base\`) in the corpus's code — one line per site: \`path:line\`, relation, the declaration the site is in, and the source line. Base sites come first, then constructions, then calls. The sites are found by parsing (tree-sitter), matched by NAME and not resolved: a method name also matches same-named methods of other types, so narrow with \`path_prefix\` and check the lines. Other uses (type annotations, imports, macros, references in strings) are not recorded — search the files for those.`,
+    inputSchema: {
+        type: "object",
+        properties: {
+            name: { type: "string", description: 'The name without qualifiers (e.g. "urlEncode", not "StringTools.urlEncode"; a qualifier is dropped). Case-insensitive unless a case-exact match exists.' },
+            relation: { type: "string", enum: ["base", "new", "call"], description: "Optional: only this relation." },
+            path_prefix: { type: "string", description: 'Optional knowledge-relative path prefix, e.g. "pixi/" or "haxe/std/".' },
+            limit: { type: "number", description: `Results to return, default ${symbolTable.DEFAULT_LIMIT}, at most ${symbolTable.MAX_LIMIT}.` },
+        },
+        required: ["name"],
+    },
+};
+
 /** The tool-list fragment: present only behind the switch. */
 export function symbolTableTools(env?: Record<string, string | undefined>): unknown[] {
-    return symbolTableToolsEnabled(env) ? [FIND_SYMBOL_TOOL_SPEC, FILE_OUTLINE_TOOL_SPEC] : [];
+    return symbolTableToolsEnabled(env) ? [FIND_SYMBOL_TOOL_SPEC, FILE_OUTLINE_TOOL_SPEC, FIND_REFERENCES_TOOL_SPEC] : [];
 }
 
 /** The served version's table file, or null when no knowledge root or version is known. */
@@ -62,6 +78,13 @@ function tableAt(file: string): any {
     if (!loaded || loaded.file !== file || loaded.mtimeMs !== mtimeMs) loaded = { file, mtimeMs, table: symbolTable.loadTable(file) };
     return loaded.table;
 }
+// The relation table's index (name -> byte range); its rows stay on disk.
+let loadedRefs: { file: string; mtimeMs: number; refs: any } | null = null;
+function refsAt(file: string): any {
+    const mtimeMs = fs.statSync(file).mtimeMs;
+    if (!loadedRefs || loadedRefs.file !== file || loadedRefs.mtimeMs !== mtimeMs) loadedRefs = { file, mtimeMs, refs: symbolTable.loadRefs(file) };
+    return loadedRefs.refs;
+}
 
 export async function handleSymbolTableTool(name: string, args: any, opts: { tablePath?: string | null; knowledgeRoot?: string | null } = {}) {
     const startedAt = Date.now();
@@ -70,8 +93,18 @@ export async function handleSymbolTableTool(name: string, args: any, opts: { tab
     if (!file || !fs.existsSync(file)) {
         return { content: [{ type: "text", text: `The served index version has no symbol table${file ? ` (${file})` : ''}; it is built by the index apply. Search the files instead.` }], isError: true };
     }
-    const table = tableAt(file);
-    const result = name === "find_symbol" ? symbolTable.findSymbol(table, args || {}) : symbolTable.fileOutline(table, args || {});
+    const lineOf = symbolTable.lineReader(root);
+    let result: any;
+    if (name === "find_references") {
+        const refsFile = symbolTable.refsFileFor(file);
+        if (!fs.existsSync(refsFile)) {
+            return { content: [{ type: "text", text: `The served index version has no relation table (${refsFile}); it is built with the symbol table. Search the files (grep) for the name instead.` }], isError: true };
+        }
+        result = symbolTable.findReferences(refsAt(refsFile), args || {}, { lineOf });
+    } else {
+        const table = tableAt(file);
+        result = name === "find_symbol" ? symbolTable.findSymbol(table, args || {}, { lineOf }) : symbolTable.fileOutline(table, args || {});
+    }
     // The paths are knowledge-relative; the root is named so a caller can read and grep the files themselves.
     let text = root ? `Knowledge root: ${root}\n${result.text}` : result.text;
     if (isUsageLogEnabled()) {

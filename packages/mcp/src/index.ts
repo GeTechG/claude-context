@@ -118,7 +118,7 @@ Search the indexed corpus. Omit \`path\` for the local knowledge base.
 
 🎯 **What is indexed**:
 - Documentation, books, guides and the code examples inside them: how an API is meant to be used, concepts, tutorials.
-- **Source code is not in this index.** To find where a class, function or method is declared, use \`find_symbol\` / \`file_outline\` when they are offered, then read or grep the files under the knowledge root they name.
+- **Source code is not in this index.** To find where a class, function or method is declared, use \`find_symbol\` / \`file_outline\` when they are offered, and \`find_references\` to find where a name is called, constructed or extended; then read or grep the files under the knowledge root they name.
 
 ✨ **Usage Guidance**:
 - If the codebase is not indexed, this tool will return a clear error message indicating that indexing is required first.
@@ -322,8 +322,8 @@ Search the indexed corpus. Omit \`path\` for the local knowledge base.
                             required: ["answer", "request_ids"]
                         }
                     },
-                    // code-navigation-by-symbol-table: find_symbol and file_outline over the served
-                    // version's parsed declaration table, off until SYMBOL_TABLE_TOOLS is on.
+                    // code-navigation-by-symbol-table: find_symbol, file_outline and find_references over the served
+                    // version's parsed declaration and relation tables, off until SYMBOL_TABLE_TOOLS is on.
                     ...(symbolTableTools() as any[]),
                 ]
             };
@@ -343,6 +343,7 @@ Search the indexed corpus. Omit \`path\` for the local knowledge base.
                     return await this.toolHandlers.handleExpandContext(args);
                 case "find_symbol":
                 case "file_outline":
+                case "find_references":
                     if (!symbolTableToolsEnabled()) throw new Error(`Unknown tool: ${name}`);
                     return await handleSymbolTableTool(name, args);
                 case "record_answer":
