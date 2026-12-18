@@ -182,8 +182,8 @@ importers:
         specifier: ^0.25.0
         version: 0.25.0(tree-sitter@0.25.0)
       tree-sitter-haxe:
-        specifier: file:../../../tree-sitter-haxe/tree-sitter-haxe-0.4.6.tgz
-        version: file:../tree-sitter-haxe/tree-sitter-haxe-0.4.6.tgz(tree-sitter@0.25.0)
+        specifier: file:../../../tree-sitter-haxe/tree-sitter-haxe-0.7.0.tgz
+        version: file:../tree-sitter-haxe/tree-sitter-haxe-0.7.0.tgz(tree-sitter@0.25.0)
       tree-sitter-hxml:
         specifier: file:../../../tree-sitter-hxml/tree-sitter-hxml-0.2.3.tgz
         version: file:../tree-sitter-hxml/tree-sitter-hxml-0.2.3.tgz(tree-sitter@0.25.0)
@@ -1248,49 +1248,41 @@ packages:
     resolution: {integrity: sha512-vdqBh911wc5awE2bX2zx3eflbyv8U9xbE/jVKAm425eRoOVv/VseGZsqi3A3SykckSpF4wSROkbQPvbQFn8EsA==}
     cpu: [arm64]
     os: [linux]
-    libc: [glibc]
 
   '@unrs/resolver-binding-linux-arm64-musl@1.9.0':
     resolution: {integrity: sha512-/8JFZ/SnuDr1lLEVsxsuVwrsGquTvT51RZGvyDB/dOK3oYK2UqeXzgeyq6Otp8FZXQcEYqJwxb9v+gtdXn03eQ==}
     cpu: [arm64]
     os: [linux]
-    libc: [musl]
 
   '@unrs/resolver-binding-linux-ppc64-gnu@1.9.0':
     resolution: {integrity: sha512-FkJjybtrl+rajTw4loI3L6YqSOpeZfDls4SstL/5lsP2bka9TiHUjgMBjygeZEis1oC8LfJTS8FSgpKPaQx2tQ==}
     cpu: [ppc64]
     os: [linux]
-    libc: [glibc]
 
   '@unrs/resolver-binding-linux-riscv64-gnu@1.9.0':
     resolution: {integrity: sha512-w/NZfHNeDusbqSZ8r/hp8iL4S39h4+vQMc9/vvzuIKMWKppyUGKm3IST0Qv0aOZ1rzIbl9SrDeIqK86ZpUK37w==}
     cpu: [riscv64]
     os: [linux]
-    libc: [glibc]
 
   '@unrs/resolver-binding-linux-riscv64-musl@1.9.0':
     resolution: {integrity: sha512-bEPBosut8/8KQbUixPry8zg/fOzVOWyvwzOfz0C0Rw6dp+wIBseyiHKjkcSyZKv/98edrbMknBaMNJfA/UEdqw==}
     cpu: [riscv64]
     os: [linux]
-    libc: [musl]
 
   '@unrs/resolver-binding-linux-s390x-gnu@1.9.0':
     resolution: {integrity: sha512-LDtMT7moE3gK753gG4pc31AAqGUC86j3AplaFusc717EUGF9ZFJ356sdQzzZzkBk1XzMdxFyZ4f/i35NKM/lFA==}
     cpu: [s390x]
     os: [linux]
-    libc: [glibc]
 
   '@unrs/resolver-binding-linux-x64-gnu@1.9.0':
     resolution: {integrity: sha512-WmFd5KINHIXj8o1mPaT8QRjA9HgSXhN1gl9Da4IZihARihEnOylu4co7i/yeaIpcfsI6sYs33cNZKyHYDh0lrA==}
     cpu: [x64]
     os: [linux]
-    libc: [glibc]
 
   '@unrs/resolver-binding-linux-x64-musl@1.9.0':
     resolution: {integrity: sha512-CYuXbANW+WgzVRIl8/QvZmDaZxrqvOldOwlbUjIM4pQ46FJ0W5cinJ/Ghwa/Ng1ZPMJMk1VFdsD/XwmCGIXBWg==}
     cpu: [x64]
     os: [linux]
-    libc: [musl]
 
   '@unrs/resolver-binding-wasm32-wasi@1.9.0':
     resolution: {integrity: sha512-6Rp2WH0OoitMYR57Z6VE8Y6corX8C6QEMWLgOV6qXiJIeZ1F9WGXY/yQ8yDC4iTraotyLOeJ2Asea0urWj2fKQ==}
@@ -3997,9 +3989,9 @@ packages:
       tree-sitter:
         optional: true
 
-  tree-sitter-haxe@file:../tree-sitter-haxe/tree-sitter-haxe-0.4.6.tgz:
-    resolution: {integrity: sha512-4dK715aPEOTOPx5rsWdc0EFwo2VTOCTUWeWZPLH5kki2Kw/FblZCi8T9Up4dYXjEbXLFsgbP8aAmKJJzcv0vdw==, tarball: file:../tree-sitter-haxe/tree-sitter-haxe-0.4.6.tgz}
-    version: 0.4.6
+  tree-sitter-haxe@file:../tree-sitter-haxe/tree-sitter-haxe-0.7.0.tgz:
+    resolution: {integrity: sha512-zwljBbwvZqQTDOu+OxzoDLLHGC8DosUYPcsP2agfGytqzIGzE54atfslu/iM1Lh7AYAt01lAA+4Ygb2Pq7I+zw==, tarball: file:../tree-sitter-haxe/tree-sitter-haxe-0.7.0.tgz}
+    version: 0.7.0
     peerDependencies:
       tree-sitter: ^0.25.0
     peerDependenciesMeta:
@@ -4007,7 +3999,7 @@ packages:
         optional: true
 
   tree-sitter-hxml@file:../tree-sitter-hxml/tree-sitter-hxml-0.2.3.tgz:
-    resolution: {integrity: sha512-uFOEljPTxrZYBBotQSMM4WGx9Mx1Ko0uyaed/B396yFdtVulaboOGGxkw8+yuU8FgXyww2ouQ/D4uf24qt0PgQ==, tarball: file:../tree-sitter-hxml/tree-sitter-hxml-0.2.3.tgz}
+    resolution: {integrity: sha512-Tvt8L5l41YHN2x/lqBv+d+GhA5PenF8mVeZzM12kLcR9z0u3ZCoMKZD3h0LyYTjVcYOD7DBfNUOrrl4arStU3w==, tarball: file:../tree-sitter-hxml/tree-sitter-hxml-0.2.3.tgz}
     version: 0.2.3
     peerDependencies:
       tree-sitter: ^0.25.0
@@ -8689,7 +8681,7 @@ snapshots:
     optionalDependencies:
       tree-sitter: 0.25.0
 
-  tree-sitter-haxe@file:../tree-sitter-haxe/tree-sitter-haxe-0.4.6.tgz(tree-sitter@0.25.0):
+  tree-sitter-haxe@file:../tree-sitter-haxe/tree-sitter-haxe-0.7.0.tgz(tree-sitter@0.25.0):
     dependencies:
       node-addon-api: 8.7.0
       node-gyp-build: 4.8.4
